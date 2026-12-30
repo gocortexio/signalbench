@@ -2,18 +2,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::config::TechniqueConfig;
+use crate::techniques::command_and_control::{requests_outcome, sinkhole_client};
 use crate::techniques::{
-    AttackTechnique, CleanupFuture, ExecuteFuture, SimulationResult, Technique,
+    AttackTechnique, CleanupFuture, ExecuteFuture, Matrix, SimulationResult, Technique,
 };
 use async_trait::async_trait;
-use log::{debug, error, info, warn};
-use std::fs::File;
+use log::{info, warn};
 use std::io::Write;
-use std::path::Path;
 use tokio::time::{sleep, Duration};
+use crate::runner::interrupt::interrupted;
+use crate::utils::run_files::{remove_artifacts, RunFiles, RunLog};
+
+const DEFAULT_LOG: &str = "/tmp/signalbench_t1567_sp.log";
 
 const CHUNK_SIZE: usize = 32 * 1024; // 32 KB
 const TOTAL_SIZE: usize = 4 * CHUNK_SIZE; // 128 KB (4 chunks)
+/// createUploadSession, three chunks and the last one.
+const SESSION_REQUESTS: u32 = 5;
 const SP_UA: &str =
     "Microsoft Office/16.0 (Windows NT 10.0; Microsoft SharePoint; MAPI 15.00.4569.1508)";
 const SP_AUTH: &str = "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIsIngtbXMtbGlicmFyeSI6ImxjYXBpIn0.eyJhcHBpZCI6InNpZ25hbGJlbmNoLXQxNTY3In0.telemetry-only";
@@ -31,11 +36,11 @@ fn chunk_data(idx: usize) -> Vec<u8> {
 }
 
 /// Runs one 5-request chunked upload session (1 POST + 3 PUT + 1 PUT finalize).
-/// Returns the number of requests that were sent (including errored ones).
+/// Returns the number of requests that got an answer.
 async fn upload_session(
     client: &reqwest::Client,
     host: &str,
-    log: &mut File,
+    log: &mut RunLog,
     label: &str,
 ) -> u32 {
     let file_id = uuid::Uuid::new_v4();
@@ -78,6 +83,9 @@ async fn upload_session(
 
     // -- 2-4. continueupload (3 x 32 KB chunks) ------------------------------
     for idx in 0..3usize {
+        if interrupted() {
+            return sent;
+        }
         let start = idx * CHUNK_SIZE;
         let end = start + CHUNK_SIZE - 1;
         let range = format!("bytes {start}-{end}/{TOTAL_SIZE}");
@@ -162,20 +170,20 @@ impl AttackTechnique for SharePointExfil {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, _config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
             let technique_info = self.info();
-            let log_path = "/tmp/signalbench_t1567_sp.log".to_string();
 
             if dry_run {
                 return Ok(SimulationResult {
                     technique_id: technique_info.id,
                     success: true,
                     message: "Would run two SharePoint chunked-upload sessions to sinkhole (tenant + OneDrive, 10 HTTPS requests, ~256 KB total)".to_string(),
-                    artifacts: vec![log_path],
+                    artifacts: vec![DEFAULT_LOG.to_string()],
                     cleanup_required: true,
                 });
             }
@@ -191,21 +199,11 @@ impl AttackTechnique for SharePointExfil {
                     Err(e) => return Err(format!("Invalid sinkhole address: {e}")),
                 };
 
-            let client = match reqwest::Client::builder()
-                .danger_accept_invalid_certs(true)
-                .resolve(&tenant_host, sinkhole_addr)
-                .resolve(&onedrive_host, sinkhole_addr)
-                .timeout(Duration::from_secs(30))
-                .build()
-            {
-                Ok(c) => c,
-                Err(e) => return Err(format!("Failed to build HTTP client: {e}")),
-            };
+            let client =
+                sinkhole_client(&[&tenant_host, &onedrive_host], sinkhole_addr, Duration::from_secs(30))?;
 
-            let mut log = match File::create(&log_path) {
-                Ok(f) => f,
-                Err(e) => return Err(format!("Failed to create log file: {e}")),
-            };
+            let mut run = RunFiles::new();
+            let (log_path, mut log) = run.log(None, DEFAULT_LOG)?;
 
             writeln!(
                 log,
@@ -231,7 +229,7 @@ impl AttackTechnique for SharePointExfil {
             println!("[T1567.002-SP] Tenant session:  {tenant_host} (-> {sinkhole_ip})");
             let tenant_sent = upload_session(&client, &tenant_host, &mut log, "TENANT").await;
 
-            sleep(Duration::from_secs(2)).await;
+            crate::runner::interrupt::sleep_unless_interrupted(Duration::from_secs(2)).await;
 
             info!("[T1567.002-SP] OneDrive session -> {onedrive_host}");
             println!("[T1567.002-SP] OneDrive session: {onedrive_host} (-> {sinkhole_ip})");
@@ -271,11 +269,12 @@ impl AttackTechnique for SharePointExfil {
             println!("\n[T1567.002-SP] {summary}");
             println!("[T1567.002-SP] Log: {log_path}");
 
+            let (success, message) = requests_outcome(total_sent, 2 * SESSION_REQUESTS, summary);
             Ok(SimulationResult {
                 technique_id: technique_info.id,
-                success: true,
-                message: summary,
-                artifacts: vec![log_path],
+                success,
+                message,
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -283,16 +282,7 @@ impl AttackTechnique for SharePointExfil {
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    if let Err(e) = std::fs::remove_file(artifact) {
-                        error!("Failed to remove artifact {artifact}: {e}");
-                    } else {
-                        debug!("Removed artifact: {artifact}");
-                    }
-                }
-            }
-            Ok(())
+            remove_artifacts(artifacts)
         })
     }
 }

@@ -20,15 +20,16 @@
 
 use crate::config::TechniqueConfig;
 use crate::techniques::{
-    AttackTechnique, CleanupFuture, ExecuteFuture, SimulationResult, Technique, TechniqueParameter,
+    AttackTechnique, CleanupFuture, ExecuteFuture, Matrix, SimulationResult, Technique, TechniqueParameter,
 };
 use async_trait::async_trait;
 use log::{debug, info, warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
+use crate::utils::bounded::Command;
+use crate::utils::run_files::{remove_artifacts, trusted_program, RunLog};
 
 /// Hard timeout for any single GTFOBins per-binary telemetry invocation.
 /// Keeps the technique from blocking on TTY-grabbing binaries (vi, vim,
@@ -43,32 +44,39 @@ const INTERACTIVE_TTY_BINARIES: &[&str] = &[
     "watch", "nano", "pico", "view", "nvim",
 ];
 
-/// Run a child process with all three standard streams nulled, kill-on-drop
-/// enabled, and a hard timeout. Returns a short outcome string suitable for
+/// Never started, only reported: `cpan` has no option that just prints.  With
+/// `--version` or `--help` and nobody to answer its questions it sets itself up
+/// in root's home, and for a user goes to the internet.
+const NEVER_STARTED: &[&str] = &["cpan"];
+
+fn never_started(binary_path: &str) -> bool {
+    let name = std::path::Path::new(binary_path).file_name().and_then(|n| n.to_str());
+    name.is_some_and(|n| NEVER_STARTED.contains(&n))
+}
+
+/// Run a child process with all three standard streams nulled and a hard
+/// timeout that kills it and what it started. Returns a short outcome string suitable for
 /// telemetry logging: `"ok"`, `"non_zero_exit"`, `"timed_out"`,
-/// `"spawn_error"`, or `"wait_error"`.
+/// `"spawn_error"` or `"not_started"`.
 async fn run_bounded(binary_path: &str, args: &[&str]) -> &'static str {
-    let mut child = match Command::new(binary_path)
+    if never_started(binary_path) {
+        return "not_started";
+    }
+    // From /: several of these load a file of the current directory when there
+    // is one (.gdbinit, .irbrc, a Python module), and it may be /tmp.
+    match Command::new(binary_path)
         .args(args)
-        .stdin(Stdio::null())
+        .current_dir("/")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+        .limit(GTFOBINS_CMD_TIMEOUT)
+        .status()
+        .await
     {
-        Ok(c) => c,
-        Err(_) => return "spawn_error",
-    };
-
-    match tokio::time::timeout(GTFOBINS_CMD_TIMEOUT, child.wait()).await {
-        Ok(Ok(status)) if status.success() => "ok",
-        Ok(Ok(_)) => "non_zero_exit",
-        Ok(Err(_)) => "wait_error",
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            "timed_out"
-        }
+        Ok(status) if status.success() => "ok",
+        Ok(_) => "non_zero_exit",
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => "timed_out",
+        Err(_) => "spawn_error",
     }
 }
 
@@ -1017,6 +1025,102 @@ pub struct ExploitableBinary {
     pub category: String,
 }
 
+/// Where the probe looks for the database's programs.
+const COMMON_PATHS: [&str; 5] = ["/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin"];
+
+/// Each program of the database found in `dirs`, by its first path there that
+/// nobody else can change (`trusted_program`), and a line for each path that
+/// somebody can: running that one as root would be running their code, which
+/// is why such a directory is dropped from PATH too (`safety::process`).
+fn find_binaries(db: &[GtfobinsEntry], dirs: &[&str]) -> (HashMap<String, String>, Vec<String>) {
+    let mut found = HashMap::new();
+    let mut refused = Vec::new();
+    for entry in db {
+        for dir in dirs {
+            let path = format!("{dir}/{}", entry.binary);
+            if !Path::new(&path).exists() {
+                continue;
+            }
+            match trusted_program(Path::new(&path)) {
+                Ok(()) => {
+                    found.insert(entry.binary.to_string(), path);
+                    break;
+                }
+                Err(why) => refused.push(format!("{path}: {why}, not run")),
+            }
+        }
+    }
+    (found, refused)
+}
+
+/// The names of the set-uid programs `find` listed, and a line for each that
+/// another user can change: its bit says nothing of the program root runs by
+/// that name.  A name is only quoted: whoever made the file chose it.
+fn suid_names(listed: &str) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut refused = Vec::new();
+    for line in listed.lines() {
+        let Some(name) = Path::new(line).file_name() else { continue };
+        match trusted_program(Path::new(line)) {
+            Ok(()) => names.push(name.to_string_lossy().into_owned()),
+            Err(why) => refused.push(format!("{line:?} (set-uid): {}, not run", why.escape_debug())),
+        }
+    }
+    (names, refused)
+}
+
+/// What `sudo -l` says the caller may run: every command, or these, by the
+/// file name of each.
+#[derive(Debug, Default)]
+struct SudoRights {
+    all: bool,
+    named: HashSet<String>,
+    denied: HashSet<String>,
+}
+
+impl SudoRights {
+    /// From the output of `sudo -l`: its lines `(runas) TAG: command, ..`.
+    fn parse(listing: &str) -> Self {
+        let mut rights = SudoRights::default();
+        for line in listing.lines() {
+            debug!("[T1548-GTFOBINS] Parsing sudo line: {line}");
+            let Some((runas, commands)) = line.trim().strip_prefix('(').and_then(|l| l.split_once(')')) else {
+                continue;
+            };
+            let to_root = runas.split([',', ':', ' ']).any(|r| matches!(r, "ALL" | "root" | "#0"));
+            if !to_root && !commands.contains("NOPASSWD:") {
+                continue;
+            }
+            // A comma in a command's arguments is written `\,`
+            for command in commands.replace("\\,", " ").split(',') {
+                // past the tags (NOPASSWD:, SETENV:) and options (CWD=..)
+                let Some(word) = command
+                    .split_whitespace()
+                    .find(|w| *w == "ALL" || w.starts_with(['/', '!']) || *w == "sudoedit")
+                else {
+                    continue;
+                };
+                let name = word.rsplit('/').next().unwrap_or(word).to_string();
+                if word == "ALL" {
+                    // (ALL, !root) ALL is not all: never as root
+                    rights.all |= !runas.contains('!');
+                } else if word.starts_with('!') {
+                    rights.denied.insert(name);
+                } else {
+                    rights.named.insert(name);
+                }
+            }
+        }
+        rights
+    }
+
+    /// Whether a program of the database is one of them; `ALL` stands only
+    /// for the programs that are `installed`.
+    fn allow(&self, binary: &str, installed: bool) -> bool {
+        self.named.contains(binary) || (self.all && installed && !self.denied.contains(binary))
+    }
+}
+
 // =============================================================================
 // T1548-GTFOBINS: GTFOBins Privilege Escalation Probe
 // =============================================================================
@@ -1064,6 +1168,7 @@ impl AttackTechnique for GtfobinsProbe {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -1126,26 +1231,18 @@ impl AttackTechnique for GtfobinsProbe {
             );
 
             let mut exploitable: Vec<ExploitableBinary> = Vec::new();
-            let mut binaries_found = 0;
             let mut sudo_entries: HashMap<String, bool> = HashMap::new();
             let mut suid_binaries: Vec<String> = Vec::new();
 
             // Enumerate which GTFOBins binaries exist on the system
             info!("[T1548-GTFOBINS] Enumerating GTFOBins binaries on system");
 
-            let common_paths = ["/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin"];
-            let mut binary_paths: HashMap<String, String> = HashMap::new();
-
-            for entry in &gtfobins_db {
-                for base_path in &common_paths {
-                    let full_path = format!("{}/{}", base_path, entry.binary);
-                    if Path::new(&full_path).exists() {
-                        debug!("[T1548-GTFOBINS] Found: {} at {}", entry.binary, full_path);
-                        binary_paths.insert(entry.binary.to_string(), full_path.clone());
-                        binaries_found += 1;
-                        break;
-                    }
-                }
+            // Only what nobody else can change is ever started, or counted:
+            // these run below, by absolute path, perhaps as root.
+            let (binary_paths, mut refused) = find_binaries(&gtfobins_db, &COMMON_PATHS);
+            let binaries_found = binary_paths.len();
+            for (binary, path) in &binary_paths {
+                debug!("[T1548-GTFOBINS] Found: {binary} at {path}");
             }
 
             info!(
@@ -1164,35 +1261,12 @@ impl AttackTechnique for GtfobinsProbe {
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         debug!("[T1548-GTFOBINS] sudo -l output: {} bytes", stdout.len());
 
-                        // Parse (ALL) or (root) NOPASSWD entries
-                        for line in stdout.lines() {
-                            let line_lower = line.to_lowercase();
-                            debug!("[T1548-GTFOBINS] Parsing sudo line: {}", line);
-
-                            // Check for NOPASSWD or ALL permissions
-                            if line_lower.contains("nopasswd")
-                                || line_lower.contains("(all)")
-                                || line_lower.contains("(root)")
-                            {
-                                // Extract binary paths from the line
-                                for entry in &gtfobins_db {
-                                    if line.contains(entry.binary)
-                                        || line.contains(&format!("/{}", entry.binary))
-                                    {
-                                        debug!("[T1548-GTFOBINS] Sudo allows: {}", entry.binary);
-                                        sudo_entries.insert(entry.binary.to_string(), true);
-                                    }
-                                }
-
-                                // Check for ALL command permission
-                                if line.contains("ALL") && !line.contains("!") {
-                                    debug!("[T1548-GTFOBINS] User has ALL sudo permissions");
-                                    for entry in &gtfobins_db {
-                                        if binary_paths.contains_key(entry.binary) {
-                                            sudo_entries.insert(entry.binary.to_string(), true);
-                                        }
-                                    }
-                                }
+                        let rights = SudoRights::parse(&stdout);
+                        for entry in &gtfobins_db {
+                            let installed = binary_paths.contains_key(entry.binary);
+                            if rights.allow(entry.binary, installed) {
+                                debug!("[T1548-GTFOBINS] Sudo allows: {}", entry.binary);
+                                sudo_entries.insert(entry.binary.to_string(), true);
                             }
                         }
 
@@ -1215,7 +1289,7 @@ impl AttackTechnique for GtfobinsProbe {
             if check_suid {
                 info!("[T1548-GTFOBINS] Scanning for SUID binaries");
 
-                for base_path in &common_paths {
+                for base_path in &COMMON_PATHS {
                     debug!("[T1548-GTFOBINS] Scanning for SUID in: {}", base_path);
 
                     match Command::new("find")
@@ -1225,17 +1299,12 @@ impl AttackTechnique for GtfobinsProbe {
                     {
                         Ok(output) => {
                             let stdout = String::from_utf8_lossy(&output.stdout);
-                            for line in stdout.lines() {
-                                let binary_name = Path::new(line)
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-
-                                if !binary_name.is_empty() {
-                                    debug!("[T1548-GTFOBINS] Found SUID binary: {}", line);
-                                    suid_binaries.push(binary_name);
-                                }
+                            let (names, not_run) = suid_names(&stdout);
+                            for name in &names {
+                                debug!("[T1548-GTFOBINS] Found SUID binary: {name} (in {base_path})");
                             }
+                            suid_binaries.extend(names);
+                            refused.extend(not_run);
                         }
                         Err(e) => {
                             debug!("[T1548-GTFOBINS] find in {} failed: {}", base_path, e);
@@ -1247,6 +1316,12 @@ impl AttackTechnique for GtfobinsProbe {
                     "[T1548-GTFOBINS] Found {} SUID binaries",
                     suid_binaries.len()
                 );
+            }
+
+            refused.sort();
+            refused.dedup();
+            for line in &refused {
+                warn!("[T1548-GTFOBINS] {line}");
             }
 
             // Cross-reference and build exploitable list
@@ -1317,10 +1392,18 @@ impl AttackTechnique for GtfobinsProbe {
                             )
                             .await
                         }
-                        "python" | "python3" => {
+                        // isolated (python may be 2, which has no -I)
+                        "python" => {
                             run_bounded(
                                 &exp.binary_path,
-                                &["-c", "import os; print('signalbench_privesc_test')"],
+                                &["-E", "-s", "-c", "import os; print('signalbench_privesc_test')"],
+                            )
+                            .await
+                        }
+                        "python3" => {
+                            run_bounded(
+                                &exp.binary_path,
+                                &["-I", "-c", "import os; print('signalbench_privesc_test')"],
                             )
                             .await
                         }
@@ -1392,7 +1475,7 @@ impl AttackTechnique for GtfobinsProbe {
 
                 info!(
                     "[T1548-GTFOBINS] Generated exploitation telemetry for {} binaries",
-                    exploitable.len()
+                    exploitable.iter().filter(|e| !never_started(&e.binary_path)).count()
                 );
             }
 
@@ -1415,6 +1498,7 @@ impl AttackTechnique for GtfobinsProbe {
                 "  [INFO] Found {} SUID binaries",
                 suid_binaries.len()
             ));
+            result_lines.extend(refused.iter().map(|line| format!("  [WARN] {line}")));
             result_lines.push(String::new());
 
             if exploitable.is_empty() {
@@ -1449,47 +1533,34 @@ impl AttackTechnique for GtfobinsProbe {
             let result_message = result_lines.join("\n");
             info!("{}", result_message);
 
-            // Create artefact file with findings
-            let artefact_path = "/tmp/signalbench_gtfobins_probe.txt";
-            if let Ok(mut file) = std::fs::File::create(artefact_path) {
-                use std::io::Write;
-                let _ = writeln!(file, "SignalBench GTFOBins Probe Results");
-                let _ = writeln!(file, "Generated: {}", chrono::Local::now());
-                let _ = writeln!(file);
-                let _ = writeln!(file, "{}", result_message);
+            // Create artefact file with findings: which binaries here are
+            // the way to root, so owner-only and never through a file or
+            // link someone else left at the path
+            let mut artifacts = Vec::new();
+            match RunLog::create(None, "/tmp/signalbench_gtfobins_probe.txt") {
+                Ok((artefact_path, mut file)) => {
+                    use std::io::Write;
+                    let _ = writeln!(file, "SignalBench GTFOBins Probe Results");
+                    let _ = writeln!(file, "Generated: {}", chrono::Local::now());
+                    let _ = writeln!(file);
+                    let _ = writeln!(file, "{}", result_message);
+                    artifacts.push(artefact_path);
+                }
+                Err(e) => warn!("[T1548-GTFOBINS] no results file: {e}"),
             }
 
             Ok(SimulationResult {
                 technique_id: self.info().id,
                 success: true,
                 message: result_message,
-                artifacts: vec![artefact_path.to_string()],
-                cleanup_required: true,
+                cleanup_required: !artifacts.is_empty(),
+                artifacts,
             })
         })
     }
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
-        Box::pin(async move {
-            debug!("[T1548-GTFOBINS] Starting cleanup");
-
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match std::fs::remove_file(artifact) {
-                        Ok(_) => {
-                            debug!("[T1548-GTFOBINS] Removed artefact: {}", artifact);
-                            info!("[OK] Removed: {}", artifact);
-                        }
-                        Err(e) => {
-                            warn!("[T1548-GTFOBINS] Failed to remove {}: {}", artifact, e);
-                        }
-                    }
-                }
-            }
-
-            debug!("[T1548-GTFOBINS] Cleanup complete");
-            Ok(())
-        })
+        Box::pin(async move { remove_artifacts(artifacts) })
     }
 }
 
@@ -1536,8 +1607,19 @@ const LOLBIN_PATTERNS: &[LolbinPattern] = &[
     LolbinPattern {
         name: "find-exec",
         binary: "find",
-        argv: &["find", "/tmp", "-maxdepth", "1", "-name", ".", "-exec", "id", ";"],
+        // -maxdepth 0 matches the start point exactly once (val110 PE-03:
+        // `-name .` never matches under /tmp, so -exec never ran)
+        argv: &["find", "/tmp", "-maxdepth", "0", "-exec", "id", ";"],
         vector: "find -exec spawn -- find forking a command per match",
+    },
+    LolbinPattern {
+        name: "find-exec-awk",
+        binary: "find",
+        argv: &[
+            "find", "/tmp", "-maxdepth", "0", "-exec", "awk",
+            "BEGIN{system(\"id\")}", ";",
+        ],
+        vector: "find -exec chaining into awk system() -- two-hop LOLBin chain matching real OPSEC",
     },
     LolbinPattern {
         name: "vim-shell",
@@ -1560,13 +1642,15 @@ const LOLBIN_PATTERNS: &[LolbinPattern] = &[
     LolbinPattern {
         name: "python-os-system",
         binary: "python3",
-        argv: &["python3", "-c", "import os; os.system('id')"],
+        argv: &["python3", "-I", "-c", "import os; os.system('id')"],
         vector: "python3 -c invoking os.system() -- interpreter spawning shell",
     },
     LolbinPattern {
         name: "python-subprocess",
         binary: "python3",
-        argv: &["python3", "-c", "import subprocess; subprocess.run(['id'])"],
+        // -I: `-c` puts the current directory first on the module path
+        // otherwise, and a subprocess.py planted there would run instead
+        argv: &["python3", "-I", "-c", "import subprocess; subprocess.run(['id'])"],
         vector: "python3 subprocess.run -- direct child without shell",
     },
     LolbinPattern {
@@ -1690,6 +1774,7 @@ impl AttackTechnique for LolbinAbuseExecution {
             platforms: vec!["Linux".to_string()],
             permissions: vec![],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -1785,20 +1870,17 @@ impl AttackTechnique for LolbinAbuseExecution {
                 info!("  [-->] [{}] {}", p.name, p.vector);
                 debug!("    argv = {:?}", p.argv);
                 let argv = p.argv;
-                let mut cmd = Command::new(argv[0]);
-                cmd.args(&argv[1..]);
-                cmd.stdin(Stdio::null());
-                cmd.stdout(Stdio::piped());
-                cmd.stderr(Stdio::piped());
                 let started = Instant::now();
-                let exec_result = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    cmd.output(),
-                )
-                .await;
+                // From /: gdb and others read files of the current directory
+                let exec_result = Command::new(argv[0])
+                    .args(&argv[1..])
+                    .current_dir("/")
+                    .limit(Duration::from_secs(5))
+                    .output()
+                    .await;
                 let elapsed_ms = started.elapsed().as_millis();
                 match exec_result {
-                    Ok(Ok(output)) => {
+                    Ok(output) => {
                         let ec = output.status.code().unwrap_or(-1);
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         let first_line = stdout.lines().next().unwrap_or("").trim();
@@ -1823,12 +1905,8 @@ impl AttackTechnique for LolbinAbuseExecution {
                             executed += 1;
                         }
                     }
-                    Ok(Err(e)) => {
-                        warn!("  [FAIL] [{}] spawn error: {}", p.name, e);
-                        failed += 1;
-                    }
-                    Err(_) => {
-                        warn!("  [FAIL] [{}] timed out after 5s", p.name);
+                    Err(e) => {
+                        warn!("  [FAIL] [{}] {}", p.name, e);
                         failed += 1;
                     }
                 }
@@ -1867,5 +1945,134 @@ impl AttackTechnique for LolbinAbuseExecution {
             debug!("[T1218] LOLBin abuse cleanup is a no-op (no persistent artefacts)");
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod val110_tests {
+    use super::*;
+
+    /// The rule for every python3 a root run starts: isolated, or a module
+    /// planted in the current directory runs as root.
+    #[test]
+    fn python_patterns_run_isolated() {
+        let python: Vec<_> = LOLBIN_PATTERNS.iter().filter(|p| p.binary == "python3").collect();
+        assert_eq!(python.len(), 2);
+        for p in python {
+            assert_eq!(p.argv[..2], ["python3", "-I"], "{}", p.name);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("subprocess.py"), "print('PLANTED')\n").unwrap();
+        let p = LOLBIN_PATTERNS.iter().find(|p| p.name == "python-subprocess").unwrap();
+        let Ok(out) = crate::utils::subprocess::StdCommand::new(p.argv[0])
+            .args(&p.argv[1..])
+            .current_dir(dir.path())
+            .output()
+        else {
+            return; // no python3 here
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("uid=") && !stdout.contains("PLANTED"), "{stdout}");
+    }
+
+    /// rc3 RA-1: whatever lay in /usr/local/bin was run as root, whoever
+    /// could write there or to where a link of it led.
+    #[test]
+    fn a_program_another_user_can_change_is_never_run() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let t = tempfile::tempdir().unwrap();
+        let dir = |name: &str, mode: u32| {
+            let d = t.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
+            d
+        };
+        let (open, local) = (dir("open", 0o777), dir("local", 0o755));
+        for file in [open.join("pry"), open.join("node"), local.join("vim")] {
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        }
+        symlink(open.join("node"), local.join("node")).unwrap();
+        let db: Vec<_> =
+            get_gtfobins_database().into_iter().filter(|e| ["pry", "node", "vim"].contains(&e.binary)).collect();
+        assert_eq!(db.len(), 3);
+        let at = |d: &Path, n: &str| d.join(n).to_string_lossy().into_owned();
+        let (found, refused) = find_binaries(&db, &[local.to_str().unwrap(), open.to_str().unwrap()]);
+        assert_eq!(found, HashMap::from([("vim".to_string(), at(&local, "vim"))]));
+        assert_eq!(refused.len(), 3, "{refused:?}");
+        for line in &refused {
+            assert!(line.contains("another user can change") && line.ends_with("not run"), "{line}");
+        }
+        // nor does a set-uid file of theirs make the real one a finding
+        let listed = format!("{}\n{}\n", at(&open, "pry"), at(&local, "vim"));
+        let (names, refused) = suid_names(&listed);
+        assert_eq!((names, refused.len()), (vec!["vim".to_string()], 1));
+    }
+
+    /// rc3 RA-4: the `(ALL)` of a runas list was read as every command, and
+    /// any text of the line as a program's name.
+    /// rc3 GTF-CPAN: `cpan --version` run as root configured itself in root's
+    /// home, and nothing took that away again.
+    #[tokio::test]
+    async fn cpan_is_reported_and_never_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        for (name, outcome, started) in [("cpan", "not_started", false), ("gem", "ok", true)] {
+            let (program, mark) = (t.path().join(name), t.path().join(format!("{name}.ran")));
+            std::fs::write(&program, format!("#!/bin/sh\necho \"$1\" >> '{}'\n", mark.display())).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for option in ["--version", "--help"] {
+                assert_eq!(run_bounded(program.to_str().unwrap(), &[option]).await, outcome, "{name} {option}");
+            }
+            assert_eq!(mark.exists(), started, "{name}");
+        }
+        assert!(get_gtfobins_database().iter().any(|e| e.binary == "cpan"), "still reported");
+    }
+
+    #[test]
+    fn sudo_rights_are_those_the_line_gives() {
+        let allowed = |line: &str| -> Vec<&'static str> {
+            let listing = format!(
+                "Matching Defaults entries for u on h:\n    env_reset, secure_path=/usr/bin\\:/bin\n\n\
+                 User u may run the following commands on h:\n    {line}\n"
+            );
+            let rights = SudoRights::parse(&listing);
+            let mut names: Vec<_> =
+                get_gtfobins_database().iter().map(|e| e.binary).filter(|b| rights.allow(b, *b != "zsh")).collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        assert!(allowed("(ALL) NOPASSWD: /usr/bin/ls").is_empty());
+        assert_eq!(allowed("(root) NOPASSWD: /usr/sbin/service nginx restart"), ["service"]);
+        assert_eq!(allowed("(root) NOPASSWD: /usr/bin/rsync"), ["rsync"]);
+        assert_eq!(
+            allowed("(root) SETENV: NOPASSWD: /usr/bin/vim /etc/a\\, b, PASSWD: /usr/bin/awk, !/usr/bin/tar"),
+            ["awk", "vim"]
+        );
+        for line in ["(ALL : ALL) ALL", "(ALL) ALL", "(root) NOPASSWD: ALL", "(www) NOPASSWD: ALL"] {
+            let all = allowed(line);
+            assert!(all.len() > 100 && all.contains(&"vim") && !all.contains(&"zsh"), "{line}: {}", all.len());
+        }
+        assert!(!allowed("(ALL) ALL, !/usr/bin/vim").contains(&"vim"));
+        assert!(allowed("(ALL, !root) ALL").is_empty());
+        assert!(allowed("(www) /usr/bin/vim").is_empty());
+        assert!(SudoRights::parse("Sorry, user u may not run sudo on h.\n").named.is_empty());
+    }
+
+    /// val110 PE-03: the find patterns never fired -exec.  Run them for real
+    /// (find and awk are on every CI and lab host) and require id's output.
+    #[test]
+    fn the_find_patterns_really_exec_their_child() {
+        for name in ["find-exec", "find-exec-awk"] {
+            let p = LOLBIN_PATTERNS.iter().find(|p| p.name == name).unwrap();
+            let out = crate::utils::subprocess::StdCommand::new(p.argv[0])
+                .args(&p.argv[1..])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("uid="), "{name}: -exec did not run: {stdout:?}");
+            assert_eq!(stdout.matches("uid=").count(), 1, "{name} must exec once");
+        }
     }
 }

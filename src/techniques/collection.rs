@@ -9,16 +9,64 @@
 // Part of the GoCortex.io platform for security testing and validation
 
 use crate::config::TechniqueConfig;
-use crate::techniques::{AttackTechnique, SimulationResult, Technique, TechniqueParameter};
+use crate::techniques::{AttackTechnique, Matrix, SimulationResult, Technique, TechniqueParameter};
 use crate::techniques::{CleanupFuture, ExecuteFuture};
 use async_trait::async_trait;
 use log::{info, warn};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use tokio::process::Command;
+use crate::utils::bounded::Command;
+use crate::utils::run_files::{param, remove_artifacts, RunFiles};
 use uuid::Uuid;
+
+/// The run's directory: private, as the archive holds /etc/shadow and
+/// root's SSH keys when root runs it (rc safety S7: it was 0644 in /tmp).
+const DEFAULT_DIR: &str = "/tmp/signalbench_collection";
+const DEFAULT_REPORT: &str = "/tmp/signalbench_collection_report.json";
+
+/// The T1119 archive goes beside the staging directory, not inside it
+/// (val110 PE-08: tar read its own growing output, warned "file changed as
+/// we read it" and exited 1 on every run).  Both are in the run's private
+/// directory.
+pub fn t1119_archive_path(staging_dir: &str) -> String {
+    format!("{}.tar.gz", staging_dir.trim_end_matches('/'))
+}
+
+/// Copy one file into the staging directory: only a regular file (another
+/// user's FIFO or device in /tmp is not opened for reading), at most
+/// `max` bytes of it, into a new 0600 file.
+fn stage_file(run: &mut RunFiles, from: &Path, to: &str, max: u64) -> Result<u64, String> {
+    use std::io::Read;
+    let source = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(from)
+        .map_err(|e| e.to_string())?;
+    if !source.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    let mut staged = run.create(to)?;
+    std::io::copy(&mut source.take(max), &mut staged).map_err(|e| e.to_string())
+}
+
+/// Archive the staging directory (`tar czf`, as an attacker would) into a
+/// file made 0600 before tar writes to it.
+async fn archive_staging(run: &mut RunFiles, staging_dir: &str) -> Result<String, String> {
+    let archive = t1119_archive_path(staging_dir);
+    drop(run.create(&archive)?);
+    let out = Command::new("tar")
+        .args(["czf", &archive, "-C", staging_dir, "."])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(archive)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
 
 pub struct AutomatedCollection {}
 
@@ -28,7 +76,7 @@ impl AttackTechnique for AutomatedCollection {
         Technique {
             id: "T1119".to_string(),
             name: "Automated Collection".to_string(),
-            description: "Recursively searches and collects sensitive files from /home/*/,  /var/log/, /opt/, /tmp/ targeting patterns like *.key, *.pem, *.conf, *.db, *.sql, *secret*, *password*, *.env. Creates staging directory in /tmp/signalbench_collection_<uuid>/, copies ALL matching files, archives them with tar czf, extracts comprehensive metadata (sizes, timestamps, permissions, owners), and generates detailed JSON collection report. FULLY REVERSIBLE with complete cleanup of staging directory and archives.".to_string(),
+            description: "Lists $HOME, $HOME/.ssh, /tmp, /var/log, /opt, /etc and /root/.ssh (not their subdirectories) for sensitive files matching patterns like *.key, *.pem, *.conf, *.db, *.sql, *secret*, *password*, *.env. Creates staging directory in a private (0700) /tmp/signalbench_collection_<random>/, copies up to max_files matching files, archives them there with tar czf (owner-only), records their metadata (sizes, timestamps, permissions), and generates a JSON collection report. FULLY REVERSIBLE with complete cleanup of staging directory and archives.".to_string(),
             category: "collection".to_string(),
             parameters: vec![
                 TechniqueParameter {
@@ -45,16 +93,17 @@ impl AttackTechnique for AutomatedCollection {
                 },
                 TechniqueParameter {
                     name: "output_report".to_string(),
-                    description: "Path to save collection report JSON".to_string(),
+                    description: "Path to save collection report JSON. Default: signalbench_collection_report.json in the run's private directory. A path you name is refused if anything is there".to_string(),
                     required: false,
-                    default: Some("/tmp/signalbench_collection_report.json".to_string()),
+                    default: Some(DEFAULT_REPORT.to_string()),
                 },
             ],
-            detection: "Monitor for recursive file system enumeration, access to sensitive configuration files, tar/archive creation with suspicious patterns, mass file copying operations, metadata extraction from system files, and creation of staging directories in /tmp. Watch for processes reading multiple .key, .pem, .env, and configuration files.".to_string(),
+            detection: "Monitor for one process listing several directories and reading many files in them, access to sensitive configuration files, tar/archive creation with suspicious patterns, mass file copying operations, metadata extraction from system files, and creation of staging directories in /tmp. Watch for processes reading multiple .key, .pem, .env, and configuration files.".to_string(),
             cleanup_support: true,
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -74,15 +123,9 @@ impl AttackTechnique for AutomatedCollection {
                 .parse::<u64>()
                 .unwrap_or(1048576);
 
-            let output_report = config
-                .parameters
-                .get("output_report")
-                .unwrap_or(&"/tmp/signalbench_collection_report.json".to_string())
-                .clone();
+            let requested_report = param(config, "output_report").filter(|r| r != DEFAULT_REPORT);
 
             let session_id = Uuid::new_v4().to_string().replace("-", "");
-            let staging_dir = format!("/tmp/signalbench_collection_{session_id}");
-            let archive_path = format!("{staging_dir}/collection_archive.tar.gz");
 
             let search_dirs = vec![
                 format!(
@@ -132,6 +175,11 @@ impl AttackTechnique for AutomatedCollection {
                     target_patterns.join(", ")
                 );
                 info!("[DRY RUN]   Max files: {max_files}, Max size: {max_file_size} bytes");
+                let staging_dir = format!("{DEFAULT_DIR}_<random>/signalbench_collection_{session_id}");
+                let archive_path = t1119_archive_path(&staging_dir);
+                let output_report = requested_report.unwrap_or_else(|| {
+                    format!("{DEFAULT_DIR}_<random>/signalbench_collection_report.json")
+                });
                 info!("[DRY RUN]   Staging: {staging_dir}");
                 info!("[DRY RUN]   Archive: {archive_path}");
                 return Ok(SimulationResult {
@@ -144,12 +192,16 @@ impl AttackTechnique for AutomatedCollection {
             }
 
             info!("Starting automated collection (Session: {session_id})...");
-            info!("Creating staging directory: {staging_dir}");
+            let mut run = RunFiles::new();
+            let run_dir = run.dir(None, DEFAULT_DIR)?;
+            let staging_dir = run.dir(
+                Some(&format!("{run_dir}/signalbench_collection_{session_id}")),
+                DEFAULT_DIR,
+            )?;
+            let output_report = requested_report
+                .unwrap_or_else(|| format!("{run_dir}/signalbench_collection_report.json"));
+            info!("Created staging directory: {staging_dir}");
 
-            fs::create_dir_all(&staging_dir)
-                .map_err(|e| format!("Failed to create staging directory: {e}"))?;
-
-            let mut artifacts = vec![staging_dir.clone(), output_report.clone()];
             let mut collected_files = Vec::new();
             let mut collection_metadata = Vec::new();
             let mut total_size = 0u64;
@@ -227,10 +279,14 @@ impl AttackTechnique for AutomatedCollection {
 
                         let permissions = format!("{:o}", metadata.permissions().mode() & 0o777);
 
-                        // Copy file to staging directory
-                        let dest_path = format!("{staging_dir}/{file_name}");
-                        if fs::copy(&path, &dest_path).is_ok() {
-                            info!("Collected: {} ({} bytes)", path.display(), metadata.len());
+                        // Copy file to staging directory (0600; a second
+                        // file of the same name keeps both)
+                        let mut dest_path = format!("{staging_dir}/{file_name}");
+                        if Path::new(&dest_path).exists() {
+                            dest_path = format!("{staging_dir}/{}_{file_name}", collected_files.len());
+                        }
+                        if stage_file(&mut run, &path, &dest_path, max_file_size).is_ok() {
+                            info!("Collected: {} ({} bytes)", crate::logger::one_line(&path.to_string_lossy()), metadata.len());
 
                             collection_metadata.push(serde_json::json!({
                                 "original_path": path.to_string_lossy(),
@@ -261,30 +317,19 @@ impl AttackTechnique for AutomatedCollection {
             // Phase 2: Create tar archive
             info!("Phase 2: Creating tar.gz archive...");
 
+            let mut archive_status = "no files to archive".to_string();
             if !collected_files.is_empty() {
-                let tar_output = Command::new("tar")
-                    .args(["czf", &archive_path, "-C", &staging_dir, "."])
-                    .output()
-                    .await;
-
-                match tar_output {
-                    Ok(output) if output.status.success() => {
-                        info!("Archive created successfully: {archive_path}");
-                        artifacts.push(archive_path.clone());
-
-                        // Get archive size
-                        if let Ok(archive_metadata) = fs::metadata(&archive_path) {
+                match archive_staging(&mut run, &staging_dir).await {
+                    Ok(archive) => {
+                        info!("Archive created successfully: {archive}");
+                        if let Ok(archive_metadata) = fs::metadata(&archive) {
                             info!("Archive size: {} bytes", archive_metadata.len());
                         }
-                    }
-                    Ok(output) => {
-                        warn!(
-                            "tar command failed: {}",
-                            String::from_utf8_lossy(&output.stderr)
-                        );
+                        archive_status = format!("archive {archive} created");
                     }
                     Err(e) => {
-                        warn!("Failed to execute tar: {e}");
+                        warn!("tar command failed: {e}");
+                        archive_status = format!("archive step failed: {e}");
                     }
                 }
             }
@@ -306,12 +351,11 @@ impl AttackTechnique for AutomatedCollection {
                     "target_patterns": target_patterns,
                 },
                 "staging_directory": staging_dir,
-                "archive_path": archive_path,
+                "archive_path": t1119_archive_path(&staging_dir),
                 "collected_files": collection_metadata,
             });
 
-            let mut report_file = File::create(&output_report)
-                .map_err(|e| format!("Failed to create report file: {e}"))?;
+            let mut report_file = run.create(&output_report)?;
 
             report_file
                 .write_all(
@@ -327,11 +371,12 @@ impl AttackTechnique for AutomatedCollection {
                 technique_id: self.info().id,
                 success: true,
                 message: format!(
-                    "Successfully collected {} files ({} bytes) into staging directory and archive. Report generated.",
+                    "Successfully collected {} files ({} bytes) into staging directory; {}. Report generated.",
                     collected_files.len(),
-                    total_size
+                    total_size,
+                    archive_status
                 ),
-                artifacts,
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -340,25 +385,76 @@ impl AttackTechnique for AutomatedCollection {
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
             info!("Starting cleanup of automated collection artifacts...");
-
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    if Path::new(artifact).is_dir() {
-                        match fs::remove_dir_all(artifact) {
-                            Ok(_) => info!("Removed staging directory: {artifact}"),
-                            Err(e) => warn!("Failed to remove directory {artifact}: {e}"),
-                        }
-                    } else {
-                        match fs::remove_file(artifact) {
-                            Ok(_) => info!("Removed file: {artifact}"),
-                            Err(e) => warn!("Failed to remove file {artifact}: {e}"),
-                        }
-                    }
-                }
-            }
-
+            remove_artifacts(artifacts)?;
             info!("Automated collection cleanup completed");
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod val110_tests {
+    use super::*;
+
+    #[test]
+    fn the_archive_is_outside_the_tree_it_archives_and_tar_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("signalbench_collection_x");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("id_rsa"), vec![b'k'; 200_000]).unwrap();
+        let staging = staging.to_str().unwrap();
+        let archive = t1119_archive_path(staging);
+        assert!(!archive.starts_with(&format!("{staging}/")), "{archive}");
+        let out = crate::utils::subprocess::StdCommand::new("tar")
+            .args(["czf", &archive, "-C", staging, "."])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The description, here and in the JSON and TECHNIQUES.md copied to the
+    /// public repository, claimed a recursive search of every home.
+    #[test]
+    fn the_description_is_what_the_technique_does() {
+        let json: serde_json::Value =
+            serde_json::from_str(include_str!("../../docs/attack-scenarios.json")).unwrap();
+        let entry = json["scenarios"].as_array().unwrap().iter().find(|e| e["techniqueId"] == "T1119").unwrap();
+        let docs = include_str!("../../docs/TECHNIQUES.md");
+        let section = docs.split("### T1119 - ").nth(1).unwrap().split("\n## ").next().unwrap();
+        let description = AutomatedCollection {}.info().description;
+        for said in [description.as_str(), entry["fullDescription"].as_str().unwrap(), section] {
+            for wrong in ["ecursive", "/home/", "ALL matching", "owners", "MD5"] {
+                assert!(!said.contains(wrong), "{wrong}: {said}");
+            }
+            for place in ["$HOME", "/.ssh", "/tmp", "/var/log", "/opt", "/etc", "/root/.ssh"] {
+                assert!(said.contains(place), "{place}: {said}");
+            }
+        }
+        assert!(!entry["description"].as_str().unwrap().contains("ecursive"));
+    }
+
+    /// rc safety S7: the archive of /etc/shadow and root's keys was 0644 in
+    /// /tmp.  Its directory, the copies and the archive are owner-only from
+    /// the moment they exist.
+    #[tokio::test]
+    async fn the_staged_copies_and_the_archive_are_owner_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let shadow = temp.path().join("shadow");
+        fs::write(&shadow, "root:$6$hash:1::::::\n").unwrap();
+        fs::set_permissions(&shadow, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut run = RunFiles::new();
+        let dir = run.dir(None, temp.path().join("signalbench_collection").to_str().unwrap()).unwrap();
+        let staging = run.dir(Some(&format!("{dir}/staging")), "/tmp/x").unwrap();
+        stage_file(&mut run, &shadow, &format!("{staging}/shadow"), 1000).unwrap();
+        let archive = archive_staging(&mut run, &staging).await.unwrap();
+        let mode = |p: &str| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&staging)), (0o700, 0o700));
+        assert_eq!((mode(&format!("{staging}/shadow")), mode(&archive)), (0o600, 0o600));
+        assert!(archive.starts_with(&format!("{dir}/")), "{archive}");
+        // a FIFO another user left in /tmp does not hold the run
+        let fifo = temp.path().join("x.key");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o666) }, 0);
+        assert!(stage_file(&mut run, &fifo, &format!("{staging}/x.key"), 1000).is_err());
     }
 }

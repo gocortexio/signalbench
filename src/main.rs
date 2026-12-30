@@ -14,6 +14,12 @@
 #![allow(clippy::only_used_in_recursion)]
 #![allow(clippy::collapsible_if)]
 
+// First: its println!, print! and eprintln! replace the standard ones in
+// every module below, so a closed terminal or pipe cannot end a run before
+// its cleanup.
+#[macro_use]
+mod output;
+
 mod chain;
 mod cli;
 mod config;
@@ -28,7 +34,7 @@ mod voltron;
 
 use clap::Parser;
 use cli::{Cli, Commands, VoltronCommands};
-use log::{error, info};
+use log::{error, info, warn};
 use std::{env, process};
 
 #[tokio::main]
@@ -54,6 +60,12 @@ async fn main() {
     // Initialise the logger with appropriate level
     logger::init_logger(debug_enabled);
 
+    // Before anything else is started or created: umask 077, and as root no
+    // PATH directory another user could change.
+    for line in safety::process::harden() {
+        warn!("{line}");
+    }
+
     // Log force mode activation
     if cli.force {
         info!("[FORCE] Force mode enabled - bypassing pre-checks, maximum telemetry generation");
@@ -64,30 +76,28 @@ async fn main() {
         env!("CARGO_PKG_VERSION")
     );
 
-    // Spawn a background task that listens for SIGINT/SIGTERM (Unix) and cleans up
-    // any chain file before exiting.  Tokio signal handling runs in normal async
-    // context, so it is safe to call env::var and filesystem ops here.
-    #[cfg(unix)]
-    tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigint = match signal(SignalKind::interrupt()) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        tokio::select! {
-            _ = sigint.recv() => {}
-            _ = sigterm.recv() => {}
+    // From here on SIGINT, SIGTERM and SIGHUP (the terminal is gone, as when
+    // an SSH session drops) clean up the technique in flight before the
+    // process exits (val110 PKC-03, v1.10 review S13).
+    let handler = match utils::signals::ExitSignals::install() {
+        Ok(signals) => tokio::spawn(utils::signals::exit_on_signal(signals)),
+        Err(e) => {
+            // Without it an interrupted run would leave its changes behind.
+            error!("Cannot catch SIGINT, SIGTERM and SIGHUP ({e}): not started");
+            process::exit(1);
         }
-        chain::cleanup_chain_file_from_env();
-        process::exit(130); // 128 + SIGINT(2)
-    });
+    };
 
     // Run the appropriate command
-    match run_command(cli).await {
+    let outcome = run_command(cli).await;
+    // A signal arrived: its handler is cleaning up the technique in flight
+    // and exits 130 when done -- exiting here would cut that cleanup short
+    // (lab: the handler had taken T1136.001's cleanup during --delay-cleanup,
+    // this exit(0) ran under it, and the account stayed).
+    if runner::interrupt::interrupted() {
+        let _ = handler.await;
+    }
+    match outcome {
         Ok(_) => {
             info!(
                 "SignalBench v{} completed successfully",
@@ -109,13 +119,14 @@ async fn run_command(cli: Cli) -> Result<(), String> {
     let step_delay = cli.step_delay;
 
     match cli.command {
-        Commands::List => runner::list_techniques(),
+        Commands::List { matrix } => runner::list_techniques(matrix),
         Commands::Run {
             techniques,
             dry_run,
             no_cleanup,
             config,
             chain,
+            matrix,
         } => {
             // Check safety before execution
             safety::check_environment()?;
@@ -132,12 +143,14 @@ async fn run_command(cli: Cli) -> Result<(), String> {
                     delay_cleanup,
                     step_delay,
                     chain,
+                    matrix,
                 },
             )
             .await
         }
         Commands::Category {
             categories,
+            matrix,
             dry_run,
             no_cleanup,
             config,
@@ -158,6 +171,7 @@ async fn run_command(cli: Cli) -> Result<(), String> {
                     delay_cleanup,
                     step_delay,
                     chain,
+                    matrix,
                 },
             )
             .await
@@ -181,6 +195,7 @@ async fn run_command(cli: Cli) -> Result<(), String> {
                     delay_cleanup,
                     step_delay,
                     chain,
+                    matrix: techniques::MatrixSelection::All,
                 },
             )
             .await
@@ -207,9 +222,20 @@ async fn run_command(cli: Cli) -> Result<(), String> {
                 attacker,
                 victim,
                 params,
+                no_wait,
                 debug,
             } => {
-                voltron::run_command(server, psk, technique, attacker, victim, params, debug).await
+                voltron::run_command(voltron::RunRequest {
+                    server,
+                    psk,
+                    technique,
+                    attacker,
+                    victim,
+                    params,
+                    no_wait,
+                    debug,
+                })
+                .await
             }
             VoltronCommands::List => voltron::list_command(),
             VoltronCommands::Formed { server, psk } => voltron::formed_command(server, psk).await,

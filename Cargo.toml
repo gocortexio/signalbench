@@ -1,6 +1,6 @@
 [package]
 name = "signalbench"
-version = "1.8.7"
+version = "1.11.1"
 edition = "2021"
 authors = ["Simon Sigre <info@gocortex.io>"]
 description = "Endpoint telemetry generator for security analytics, research, and training using MITRE ATT&CK techniques"
@@ -20,7 +20,6 @@ tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 colored = "2"
 chrono = { version = "0.4", features = ["serde"] }
-dirs = "6"
 tempfile = "3"
 rand = "0.9.3"
 uuid = { version = "1", features = ["v4"] }
@@ -42,3 +41,7 @@ hkdf = "0.12"
 chacha20poly1305 = "0.10"
 des = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Raw TLS under RDP's X.224 negotiation (T1021.001). Both already in Cargo.lock
+# through reqwest, with the same features (ring, no aws-lc-rs): no new crate.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }

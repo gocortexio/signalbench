@@ -18,10 +18,32 @@ pub fn init_logger(debug: bool) {
                 Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
                 record.level(),
                 record.target(),
-                record.args()
+                printable(&record.args().to_string())
             )
         })
         .init();
+}
+
+/// `text` with its control characters written out (`\u{1b}`, `\r`): names
+/// and messages that another user or host chose reach root's terminal, and
+/// must not move its cursor or change what it shows.  Line breaks and tabs
+/// stay: our own messages have them.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && !matches!(c, '\n' | '\t') {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `printable`, on one line: a line break in a file name must not begin a
+/// line of its own in the log.
+pub fn one_line(text: &str) -> String {
+    printable(text).replace('\n', "\\n")
 }
 
 /// Macro for debug logging with UTC ISO8601 timestamps
@@ -61,4 +83,18 @@ pub fn setup_file_logger(log_file: &str) -> Result<(), String> {
     // This just adds file logging as well
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v1.10 rc 2, R2A-7, F9, V-8: a file name in /tmp or a VNC server's
+    /// refusal put terminal codes on root's screen.
+    #[test]
+    fn control_characters_are_written_out() {
+        assert_eq!(printable("a\tb\nc \u{e9}"), "a\tb\nc \u{e9}");
+        assert_eq!(printable("x\r\x1b[2Ky\u{9b}z"), "x\\r\\u{1b}[2Ky\\u{9b}z");
+        assert_eq!(one_line("x\n[INFO] fine"), "x\\n[INFO] fine");
+    }
 }

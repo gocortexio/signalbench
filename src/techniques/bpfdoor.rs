@@ -21,7 +21,7 @@
 //
 // What this technique DOES (these are the IoCs an EDR signature keys on):
 //   1. socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL))  -- the namesake
-//   2. setsockopt(SO_BINDTODEVICE, "lo")               -- safety, see below
+//   2. setsockopt(SO_BINDTODEVICE, "lo") + bind(lo)    -- safety, see below
 //   3. setsockopt(SO_ATTACH_FILTER, <cBPF program>)    -- filter contains the
 //      published BPFDoor magic constants 0x5293 / 0x7255 / 0x39393939 so
 //      YARA / signature rules over /proc/<pid>/maps match.
@@ -47,10 +47,11 @@
 //     unnecessary for the coverage purpose).
 //
 // Safety envelope (hard-coded, not operator-overridable):
-//   * AF_PACKET socket bound to "lo" only via SO_BINDTODEVICE.  The socket
-//     physically cannot see traffic from any other interface.
+//   * AF_PACKET socket bound to "lo" only, with bind(2): it sees no traffic
+//     of any other interface.  (SO_BINDTODEVICE is set too, as telemetry; the
+//     kernel does not apply it to packet sockets.)
 //   * Trigger callback contains no syscalls beyond bookkeeping.
-//   * No filesystem mutation outside /tmp/signalbench_bpfdoor_<id>/ and one
+//   * No filesystem mutation outside /tmp/signalbench_bpfdoor_<random>/ and one
 //     /var/run/<documented>.pid file (tracked + cleaned).
 //   * Listen window hard-capped at 30 seconds regardless of operator config.
 //   * Refuses any masquerade_name or pid_filename outside the documented
@@ -61,14 +62,17 @@
 //
 
 use crate::config::TechniqueConfig;
-use crate::techniques::{AttackTechnique, SimulationResult, Technique, TechniqueParameter};
+use crate::techniques::{AttackTechnique, Matrix, SimulationResult, Technique, TechniqueParameter};
+use crate::utils::run_files::{
+    install_new_file, private_run_dir, remove_artifacts, undo_failed_run, write_private,
+};
 use crate::techniques::{CleanupFuture, ExecuteFuture};
 use async_trait::async_trait;
 use libc::{c_int, c_void, sock_filter, sock_fprog};
 use log::{debug, info, warn};
 use std::ffi::CString;
 use std::fs;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -137,7 +141,7 @@ TERM=xterm-256color \
 ///
 /// The filter is correct and will load cleanly under the kernel verifier.
 /// Even though it returns "accept" on magic, our trigger callback is inert,
-/// AND the SO_BINDTODEVICE binding to "lo" means no real-network packet ever
+/// AND the bind(2) to "lo" means no real-network packet ever
 /// reaches the filter to begin with.  The combination of those two guards
 /// is the safety envelope.
 fn build_bpfdoor_filter() -> Vec<sock_filter> {
@@ -200,8 +204,10 @@ fn create_packet_socket() -> Result<RawFd, String> {
 
 /// Bind the raw socket to the loopback interface only.  This is the primary
 /// safety guard: even though the cBPF filter accepts magic packets, the
-/// socket cannot see traffic from any non-loopback interface, so no real
-/// network packet can ever reach the (inert) trigger.
+/// socket sees no traffic of any other interface from here on.  (What came in
+/// between socket() and this is never read.)  bind(2) is what does it: a
+/// packet socket takes SO_BINDTODEVICE, which sensors look for, without a
+/// word and goes on seeing every interface (socket(7)).
 fn bind_to_loopback(fd: RawFd) -> Result<(), String> {
     let lo = CString::new("lo").expect("static 'lo' is a valid CString");
     // SO_BINDTODEVICE expects the interface name as a string.  The length
@@ -221,6 +227,25 @@ fn bind_to_loopback(fd: RawFd) -> Result<(), String> {
             "SO_BINDTODEVICE 'lo' failed: {}",
             std::io::Error::last_os_error()
         ));
+    }
+    // SAFETY: sockaddr_ll is plain numbers, for which zero is a value.
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    addr.sll_family = libc::AF_PACKET as u16;
+    addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
+    // SAFETY: `lo` ends in NUL and outlives the call.
+    let index = unsafe { libc::if_nametoindex(lo.as_ptr()) };
+    addr.sll_ifindex = index as c_int;
+    // SAFETY: `addr` is a whole sockaddr_ll of the length given.
+    let bound = index != 0
+        && unsafe {
+            libc::bind(
+                fd,
+                (&addr as *const libc::sockaddr_ll).cast(),
+                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+            )
+        } == 0;
+    if !bound {
+        return Err(format!("bind to 'lo' failed: {}", std::io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -300,6 +325,29 @@ fn bpfdoor_trigger_inert(packet: &[u8]) {
     );
 }
 
+/// Puts this thread's name back when dropped: the techniques after this one
+/// in a batch would otherwise run as "udevd".  By /proc and thread id, as the
+/// run may end on another thread than the one that was renamed.
+pub(crate) struct OwnThreadName {
+    comm: String,
+    name: Vec<u8>,
+}
+
+impl OwnThreadName {
+    pub(crate) fn remember() -> Option<Self> {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        let comm = format!("/proc/self/task/{tid}/comm");
+        let name = fs::read(&comm).ok()?;
+        Some(OwnThreadName { comm, name: name.trim_ascii_end().to_vec() })
+    }
+}
+
+impl Drop for OwnThreadName {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.comm, &self.name);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Technique implementation
 // ---------------------------------------------------------------------------
@@ -327,7 +375,7 @@ impl AttackTechnique for S1161BpfDoor {
                           YARA fodder strings (justforfun, HOME=/tmp, \
                           MYSQL_HISTFILE=, etc.) in both .rodata and working \
                           memory.  Safety-bounded: the raw socket is hard-bound \
-                          to the lo interface via SO_BINDTODEVICE, so the \
+                          to the lo interface with bind(2), so the \
                           filter cannot see real network traffic; the \
                           magic-packet trigger callback is provably inert (no \
                           fork, no exec, no iptables, no shell, no C2 \
@@ -395,6 +443,7 @@ impl AttackTechnique for S1161BpfDoor {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["root".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
@@ -435,13 +484,12 @@ impl AttackTechnique for S1161BpfDoor {
                 .min(30);
 
             let session_id = Uuid::new_v4().to_string().replace('-', "");
-            let work_dir = format!("/tmp/signalbench_bpfdoor_{session_id}");
-            let log_path = format!("{work_dir}/run.log");
+            let work_base = "/tmp/signalbench_bpfdoor";
 
             if dry_run {
                 info!("[DRY RUN] S1161 BPFDoor coverage probe would, in order:");
                 info!("[DRY RUN]   1. socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL))  -- requires CAP_NET_RAW");
-                info!("[DRY RUN]   2. setsockopt(SO_BINDTODEVICE, \"lo\")  -- safety envelope");
+                info!("[DRY RUN]   2. setsockopt(SO_BINDTODEVICE, \"lo\"), bind(AF_PACKET, \"lo\")  -- safety envelope");
                 info!(
                     "[DRY RUN]   3. setsockopt(SO_ATTACH_FILTER, <cBPF program with magic 0x{:04x}/0x{:04x}/0x{:08x}>)",
                     BPFDOOR_MAGIC_TCP, BPFDOOR_MAGIC_UDP, BPFDOOR_MAGIC_ICMP
@@ -450,7 +498,7 @@ impl AttackTechnique for S1161BpfDoor {
                 info!("[DRY RUN]   5. write PID file at /var/run/{pid_filename}");
                 info!("[DRY RUN]   6. log YARA fodder strings to runtime memory");
                 info!("[DRY RUN]   7. passive listen on lo for {listen_seconds}s (filter drops all -- inert trigger never fires)");
-                info!("[DRY RUN]   cleanup removes /var/run/{pid_filename} and {work_dir}");
+                info!("[DRY RUN]   cleanup removes /var/run/{pid_filename} and {work_base}_<random>");
                 return Ok(SimulationResult {
                     technique_id: self.info().id,
                     success: true,
@@ -496,15 +544,21 @@ impl AttackTechnique for S1161BpfDoor {
             ));
 
             // Work dir for the audit log.
-            if let Err(e) = fs::create_dir_all(&work_dir) {
-                warn!("[S1161] could not create {work_dir}: {e}");
-            } else {
-                artifacts.push(work_dir.clone());
-            }
+            let work_dir = match private_run_dir(work_base) {
+                Ok(dir) => {
+                    artifacts.push(dir.clone());
+                    Some(dir)
+                }
+                Err(e) => {
+                    warn!("[S1161] {e}");
+                    None
+                }
+            };
 
             // 1. Open the raw AF_PACKET socket -- the namesake mechanism.
+            // (closed when dropped, on every way out)
             let sock_fd = match create_packet_socket() {
-                Ok(fd) => fd,
+                Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
                 Err(e) => {
                     let msg = format!("[S1161] {e}");
                     warn!("{msg}");
@@ -518,24 +572,22 @@ impl AttackTechnique for S1161BpfDoor {
                     });
                 }
             };
-            let line = format!("[OK] socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)) -> fd {sock_fd}");
+            let line = format!("[OK] socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)) -> fd {}", sock_fd.as_raw_fd());
             info!("  [-->] {line}");
             report.push(line);
 
             // 2. Bind to loopback ONLY (primary safety guard).
-            if let Err(e) = bind_to_loopback(sock_fd) {
-                unsafe { libc::close(sock_fd) };
-                return Err(format!("[S1161] {e}"));
+            if let Err(e) = bind_to_loopback(sock_fd.as_raw_fd()) {
+                return Err(undo_failed_run(self, &artifacts, format!("[S1161] {e}")).await);
             }
-            let line = "[OK] setsockopt(SO_BINDTODEVICE, \"lo\") -- safety envelope".to_string();
+            let line = "[OK] setsockopt(SO_BINDTODEVICE, \"lo\"), bind(AF_PACKET, \"lo\") -- safety envelope".to_string();
             info!("  [-->] {line}");
             report.push(line);
 
             // 3. Build and attach the cBPF filter.
             let filter = build_bpfdoor_filter();
-            if let Err(e) = attach_filter(sock_fd, &filter) {
-                unsafe { libc::close(sock_fd) };
-                return Err(format!("[S1161] {e}"));
+            if let Err(e) = attach_filter(sock_fd.as_raw_fd(), &filter) {
+                return Err(undo_failed_run(self, &artifacts, format!("[S1161] {e}")).await);
             }
             let line = format!(
                 "[OK] setsockopt(SO_ATTACH_FILTER, {} cBPF instructions, magic 0x{:04x}/0x{:04x}/0x{:08x})",
@@ -547,7 +599,8 @@ impl AttackTechnique for S1161BpfDoor {
             info!("  [-->] {line}");
             report.push(line);
 
-            // 4. Masquerade the process name.
+            // 4. Masquerade the process name, until the listen window ends.
+            let _own_name = OwnThreadName::remember();
             match set_process_name(&masquerade) {
                 Ok(short) => {
                     let line = format!(
@@ -566,14 +619,16 @@ impl AttackTechnique for S1161BpfDoor {
             // 5. PID file -- only write if the documented BPFDoor name is not
             //    already taken (we never overwrite an existing file).
             let pid_path = format!("/var/run/{pid_filename}");
-            if Path::new(&pid_path).exists() {
-                let line = format!(
-                    "[--] PID file {pid_path} already exists -- refusing to overwrite"
-                );
-                warn!("  {line}");
-                report.push(line);
-            } else {
-                match fs::write(&pid_path, format!("{}\n", std::process::id())) {
+            {
+                let pid = format!("{}\n", std::process::id());
+                match install_new_file(Path::new(&pid_path), pid.as_bytes(), 0o644) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let line = format!(
+                            "[--] PID file {pid_path} already exists -- refusing to overwrite"
+                        );
+                        warn!("  {line}");
+                        report.push(line);
+                    }
                     Ok(_) => {
                         let line = format!("[OK] PID file written: {pid_path}");
                         info!("  [-->] {line}");
@@ -601,20 +656,24 @@ impl AttackTechnique for S1161BpfDoor {
             );
             info!("  [-->] {line}");
             report.push(line);
-            tokio::time::sleep(std::time::Duration::from_secs(listen_seconds)).await;
+            crate::runner::interrupt::sleep_unless_interrupted(std::time::Duration::from_secs(
+                listen_seconds,
+            ))
+            .await;
             report.push("[OK] listen window complete".to_string());
 
             // 8. Close the socket -- the BPF filter detaches with it.
-            unsafe { libc::close(sock_fd) };
+            drop(sock_fd);
             report.push("[OK] raw socket closed (cBPF filter detached)".to_string());
 
             // 9. Persist the audit log via normal I/O (the recon channel was
             //    syscall-flavoured, the audit trail is deliberately visible).
             let body = report.join("\n");
-            if let Err(e) = fs::write(&log_path, format!("{body}\n")) {
-                warn!("[S1161] could not write log {log_path}: {e}");
-            } else {
-                artifacts.push(log_path.clone());
+            if let Some(dir) = &work_dir {
+                let log_path = format!("{dir}/run.log");
+                if let Err(e) = write_private(&log_path, format!("{body}\n")) {
+                    warn!("[S1161] could not write log {log_path}: {e}");
+                }
             }
 
             let steps_ok = report.iter().filter(|l| l.starts_with("[OK]")).count();
@@ -643,32 +702,53 @@ impl AttackTechnique for S1161BpfDoor {
         Box::pin(async move {
             info!("[S1161] Cleaning up BPFDoor coverage probe artefacts...");
 
-            // Two-pass: files first (so per-file failures are surfaced
-            // before the wholesale directory removal), then directories.
-            let mut dirs: Vec<&String> = Vec::new();
-            for artifact in artifacts {
-                let p = Path::new(artifact);
-                if !p.exists() {
-                    continue;
-                }
-                if p.is_dir() {
-                    dirs.push(artifact);
-                    continue;
-                }
-                match fs::remove_file(artifact) {
-                    Ok(_) => info!("  [OK] Removed {artifact}"),
-                    Err(e) => warn!("  Failed to remove {artifact}: {e}"),
-                }
-            }
-            for dir in dirs {
-                match fs::remove_dir_all(dir) {
-                    Ok(_) => info!("  [OK] Removed dir {dir}"),
-                    Err(e) => warn!("  Failed to remove dir {dir}: {e}"),
-                }
-            }
-
+            remove_artifacts(artifacts)?;
             info!("[S1161] Cleanup complete");
             Ok(())
         })
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The masquerade ends with the run: the next technique of a batch is
+    /// not "udevd".
+    #[test]
+    fn the_thread_name_comes_back() {
+        std::thread::Builder::new()
+            .name("sb-own-name".into())
+            .spawn(|| {
+                let comm = || fs::read_to_string("/proc/thread-self/comm").unwrap().trim().to_string();
+                assert_eq!(comm(), "sb-own-name");
+                {
+                    let _own = OwnThreadName::remember();
+                    set_process_name("/sbin/udevd").unwrap();
+                    assert_eq!(comm(), "udevd");
+                }
+                assert_eq!(comm(), "sb-own-name");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// v1.10 rc 2, F5: SO_BINDTODEVICE alone left the socket on every
+    /// interface.  (A packet socket takes CAP_NET_RAW: nothing to see here
+    /// without it.)
+    #[test]
+    fn the_raw_socket_is_bound_to_loopback() {
+        let Ok(fd) = create_packet_socket() else { return };
+        bind_to_loopback(fd).unwrap();
+        let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+        let rc = unsafe { libc::getsockname(fd, (&mut addr as *mut libc::sockaddr_ll).cast(), &mut len) };
+        unsafe { libc::close(fd) };
+        assert_eq!(rc, 0);
+        let lo = CString::new("lo").unwrap();
+        assert_eq!(addr.sll_ifindex as u32, unsafe { libc::if_nametoindex(lo.as_ptr()) });
+        assert_ne!(addr.sll_ifindex, 0, "0 is every interface");
+    }
+
 }

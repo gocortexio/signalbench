@@ -1,610 +1,815 @@
 {
-  "_comment": "SignalBench v1.8.4 - Complete configuration matching ALL_CAPS mode execution",
-  "_description": "This configuration file contains all technique parameters that would be used when running: signalbench category ALL_CAPS",
+  "_comment": "SignalBench example configuration: every technique with the parameters it has by default. Keep what you change and delete the rest.",
+  "_paths": "Logs and working directories are left out: SignalBench makes them itself, new and private. A log or output file named here must not be there yet; a directory may be, if it is yours and nobody else can write to it.",
   "_usage": "signalbench category discovery --config config-example.json",
-  "_chain_usage": "signalbench category credential_access --config config-example.json --chain",
-  "_chain_note": "The --chain flag is a CLI option, not a config file parameter. It can be combined with any run or category command alongside --config. Each technique runs as a child process of the previous one, building a genuine parent/child process tree.",
-  
+  "_values": "Every parameter is a JSON string, numbers and true/false included.",
+  "global": {
+    "default_cleanup_after": true,
+    "default_timeout_seconds": 30,
+    "dry_run": false
+  },
   "techniques": {
-    
-    "T1119": {
+    "S1109": {
+      "cleanup_after": true,
       "parameters": {
-        "output_file": "/tmp/signalbench_collection.tar.gz",
-        "search_paths": "/etc,/home,/root/.ssh",
-        "patterns": "*.key,*.pem,*.conf,*secret*,*password*,*.env,*shadow*,*passwd*,*sudoers*,*id_rsa*,*id_ed25519*,*authorized_keys*"
-      },
-      "cleanup_after": true
+        "memory_size": "16",
+        "scan_interval": "2",
+        "timeout": "3"
+      }
     },
-    
-    "T1095": {
+    "S1161": {
+      "cleanup_after": true,
       "parameters": {
-        "protocol": "icmp",
-        "target": "198.135.184.22",
-        "port": "4444",
-        "log_file": "/tmp/signalbench_c2_beacon.log",
-        "command_file": "/tmp/signalbench_c2_commands.txt"
-      },
-      "cleanup_after": true
+        "listen_seconds": "5",
+        "masquerade_name": "/sbin/udevd",
+        "pid_filename": "haldrund.pid"
+      }
     },
-    
-    "T1105": {
+    "T0801-MODBUS": {
+      "cleanup_after": true,
       "parameters": {
-        "url": "https://raw.githubusercontent.com/simonsigre/gocortex/refs/heads/main/test-script.sh",
-        "output_dir": "/tmp/signalbench_download",
-        "download_tool": "curl",
-        "execution_attempt": true
-      },
-      "cleanup_after": true
+        "interval_ms": "1000",
+        "polls": "5",
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
     },
-    
-    "T1205": {
+    "T0801-S7": {
+      "cleanup_after": true,
       "parameters": {
-        "knock_ports": "7000,8000,9000",
-        "target": "198.135.184.22",
-        "log_file": "/tmp/signalbench_port_knock.log"
-      },
-      "cleanup_after": true
+        "interval_ms": "1000",
+        "polls": "5",
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
     },
-    
-    "T1105.001": {
+    "T0816-MODBUS": {
+      "cleanup_after": true,
       "parameters": {
-        "repo_count": "10",
-        "log_file": "/tmp/signalbench_github_downloads.log"
-      },
-      "cleanup_after": true
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
     },
-    
-    "T1071-IOC": {
+    "T0816-S7": {
+      "cleanup_after": true,
       "parameters": {
-        "domains": "torproject.org,onion.foundation",
-        "log_file": "/tmp/signalbench_suspicious_domains.log"
-      },
-      "cleanup_after": true
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
     },
-    
-    "Possible C2 via dnscat2": {
+    "T0836-FROSTYGOOP": {
+      "cleanup_after": true,
       "parameters": {
-        "download_url": "https://api.pan.run/test/dnscat",
-        "output_file": "/tmp/dnscat2",
-        "log_file": "/tmp/dnscat2_execution.log",
-        "c2_domain": "c2.example.com"
-      },
-      "cleanup_after": true
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
     },
-    
-    "T1059": {
+    "T0836-MODBUS": {
+      "cleanup_after": true,
       "parameters": {
-        "interpreter": "bash",
-        "obfuscation": "base64",
-        "command": "echo 'SignalBench command interpreter test' > /tmp/signalbench_execution_test",
-        "output_dir": "/tmp/signalbench_command_interpreter",
-        "log_file": "/tmp/signalbench_cmd_execution.log"
-      },
-      "cleanup_after": true
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
     },
-    
+    "T0836-S7": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0843.003-S7": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0845-S7": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0846-MODBUS": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0858-CYBERAV3NGERS": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0858-MODBUS": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0858-POLAND": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0858-S7": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0861-MODBUS": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0861-S7": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0868-MODBUS": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0868-S7": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0877-MODBUS": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0877-S7": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0888-MODBUS": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0888-S7": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T0888-WEB": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
     "T1003.001": {
+      "cleanup_after": true,
       "parameters": {
-        "target_pid": "0",
-        "dump_file": "/tmp/signalbench_memory_dump",
-        "use_ptrace": "true",
-        "enumerate_maps": "true"
-      },
-      "cleanup_after": true
+        "target_pid": "0"
+      }
     },
-    
-    "T1056.001": {
-      "parameters": {
-        "log_file": "/tmp/signalbench_keylogger.log",
-        "duration": "5"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1552.001": {
-      "parameters": {
-        "search_paths": "/tmp,/home,/etc",
-        "file_patterns": ".env,.config,config.json,settings.ini,credentials",
-        "output_file": "/tmp/signalbench_discovered_credentials.log"
-      },
-      "cleanup_after": true
-    },
-    
     "T1003.007": {
+      "cleanup_after": true,
       "parameters": {
-        "target_processes": "firefox,chrome,ssh,sshd,apache2,nginx",
-        "memory_dump_size": "4096",
         "max_processes": "5",
-        "log_file": "/tmp/signalbench_proc_dump.log",
-        "search_patterns": "password,token,key,auth,credential"
-      },
-      "cleanup_after": true
+        "max_regions": "25",
+        "memory_dump_size": "65536",
+        "target_processes": "ssh-agent,sshd,bash,systemd,firefox,chrome,nginx,apache2"
+      }
     },
-    
-    "T1110.002": {
-      "parameters": {
-        "hydra_path": "/tmp/signalbench_hydra",
-        "target_service": "ssh",
-        "target_host": "198.135.184.22",
-        "log_file": "/tmp/signalbench_hydra_log"
-      },
-      "cleanup_after": true
-    },
-    
     "T1003.008": {
+      "cleanup_after": true,
       "parameters": {
-        "output_file": "/tmp/signalbench_passwd_shadow.log"
-      },
-      "cleanup_after": true
+        "detailed_report": "true"
+      }
     },
-    
-    "T1562.002": {
-      "parameters": {
-        "audit_rules_file": "/tmp/signalbench_audit_rules"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1070.003": {
-      "parameters": {
-        "history_backup": "/tmp/signalbench_history_backup"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1574.007": {
-      "parameters": {
-        "custom_path": "/tmp/signalbench_malicious_path",
-        "env_log_file": "/tmp/signalbench_env_log"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1036.003": {
-      "parameters": {
-        "target_path": "/tmp/signalbench_crond",
-        "execute_masqueraded": "true",
-        "log_file": "/tmp/signalbench_masquerade.log"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1070.004": {
-      "parameters": {
-        "target_files": "/tmp/signalbench_test_delete",
-        "method": "all",
-        "log_file": "/tmp/signalbench_deletion.log"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1036-PROC": {
-      "parameters": {
-        "process_name": "[kworker/0:0]",
-        "runtime": "5",
-        "spawn_children": "3",
-        "log_file": "/tmp/signalbench_proc_masquerade.log"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1070.004-SELF": {
-      "parameters": {
-        "network_activity": "true",
-        "target": "198.135.184.22",
-        "delay_seconds": "3",
-        "log_file": "/tmp/signalbench_self_delete.log"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1027": {
-      "parameters": {
-        "obfuscation_type": "encoding",
-        "output_dir": "/tmp/signalbench_obfuscation",
-        "log_file": "/tmp/signalbench_obfuscation.log",
-        "execute_after": "true"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1055": {
-      "parameters": {
-        "technique": "ptrace",
-        "target_process": "self",
-        "output_dir": "/tmp/signalbench_injection",
-        "log_file": "/tmp/signalbench_injection.log"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1082": {
-      "parameters": {
-        "output_file": "/tmp/signalbench_sysinfo",
-        "commands": "uname -a,hostname,lscpu,free -h,df -h,cat /etc/os-release"
-      },
-      "cleanup_after": true
-    },
-    
     "T1016": {
+      "cleanup_after": true,
       "parameters": {
-        "output_file": "/tmp/signalbench_network_info",
-        "commands": "ip addr,ip route,netstat -tuln,cat /etc/resolv.conf"
-      },
-      "cleanup_after": true
+        "workspace_parent": "/tmp"
+      }
     },
-    
-    "T1049": {
+    "T1021.001": {
+      "cleanup_after": true,
       "parameters": {
-        "output_file": "/tmp/signalbench_network_connections.txt",
-        "commands": "netstat -tuln,ss -tunap,lsof -i"
-      },
-      "cleanup_after": true
+        "domain": "SIGNALBENCH-LAB",
+        "target_host": "rdp.signalbench.sigre.xyz",
+        "target_port": "3389",
+        "username": "sb-lab-user"
+      }
     },
-    
-    "T1046": {
+    "T1021.004": {
+      "cleanup_after": true,
       "parameters": {
-        "target_hosts": "198.135.184.22",
-        "ports": "22,80,443,8080,3389,5900",
-        "output_file": "/tmp/signalbench_port_scan_results.txt"
-      },
-      "cleanup_after": true
+        "commands": "whoami,uname -a,hostname,id,env"
+      }
     },
-    
-    "DNS reconnaissance or enumeration via DNSRecon": {
+    "T1021.005": {
+      "cleanup_after": true,
       "parameters": {
-        "target_domain": "simonsigre.com",
-        "output_file": "/tmp/signalbench_dns_recon_results.txt",
-        "subdomain_list": "www,mail,api,admin,test,dev,staging,prod"
-      },
-      "cleanup_after": true
+        "display": "0",
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "vnc_password": "signalbench",
+        "vnc_port": "5900"
+      }
     },
-    
-    "T1059.004": {
+    "T1036-PROC": {
+      "cleanup_after": true,
       "parameters": {
-        "shell": "/bin/bash",
-        "command": "echo 'SignalBench telemetry generation' > /tmp/signalbench_cmd_output",
-        "log_file": "/tmp/signalbench_cmd_log"
-      },
-      "cleanup_after": true
+        "target_name": "[kworker/0:1]"
+      }
     },
-    
-    "T1059.006": {
-      "parameters": {
-        "script_file": "/tmp/signalbench_python_script.py",
-        "log_file": "/tmp/signalbench_script_log"
-      },
-      "cleanup_after": true
+    "T1036.003": {
+      "cleanup_after": true,
+      "parameters": {}
     },
-    
-    "T1059.004.001": {
-      "parameters": {
-        "command_count": "10",
-        "bad_ports": "4444,1337,31337",
-        "target": "198.135.184.22",
-        "log_file": "/tmp/signalbench_uncommon_commands.log"
-      },
-      "cleanup_after": true
+    "T1046-COMMON": {
+      "cleanup_after": true,
+      "parameters": {}
     },
-    
+    "T1046-HIGH-VALUE": {
+      "cleanup_after": true,
+      "parameters": {}
+    },
     "T1048": {
+      "cleanup_after": true,
       "parameters": {
         "protocol": "dns",
-        "data_file": "/tmp/signalbench_exfil_data.txt",
-        "log_file": "/tmp/signalbench_exfil_log.txt",
-        "target": "198.135.184.22"
-      },
-      "cleanup_after": true
+        "target": "t1048.signalbench.sigre.xyz"
+      }
     },
-    
-    "T1496": {
-      "parameters": {
-        "cpu_stress": "true",
-        "memory_stress": "true",
-        "duration": "10",
-        "simulate_miner": "true",
-        "miner_name": "xmrig",
-        "log_file": "/tmp/signalbench_resource_hijack.log"
-      },
-      "cleanup_after": true
+    "T1049": {
+      "cleanup_after": true,
+      "parameters": {}
     },
-    
-    "T1021.004": {
-      "parameters": {
-        "targets": "127.0.0.1",
-        "username": "root",
-        "port": "2222",
-        "log_file": "/tmp/signalbench_ssh_lateral.log"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1021.005": {
-      "parameters": {
-        "targets": "127.0.0.1",
-        "port": "5900",
-        "log_file": "/tmp/signalbench_vnc_lateral.log"
-      },
-      "cleanup_after": true
-    },
-    
-    "T1547.002": {
-      "parameters": {
-        "script_name": "signalbench_startup.sh",
-        "script_content": "#!/bin/bash\necho 'SignalBench startup script' > /tmp/signalbench_startup_executed"
-      },
-      "cleanup_after": true
-    },
-    
     "T1053.003": {
+      "cleanup_after": true,
       "parameters": {
-        "cron_expression": "*/15 * * * *",
-        "command": "/usr/bin/echo 'SignalBench cron job' > /tmp/signalbench_cron_output"
-      },
-      "cleanup_after": true
+        "cron_expression": "* * * * *"
+      }
     },
-    
-    "T1505.003": {
+    "T1056.001": {
+      "cleanup_after": true,
       "parameters": {
-        "web_root": "/tmp/signalbench_webshell_test",
-        "shell_type": "php",
-        "shell_name": "signalbench_webshell.php"
-      },
-      "cleanup_after": true
+        "capture_duration": "5"
+      }
     },
-    
-    "T1098": {
+    "T1059": {
+      "cleanup_after": true,
       "parameters": {
-        "username": "signalbench_test",
-        "action": "modify",
-        "log_file": "/tmp/signalbench_account_manipulation.log"
-      },
-      "cleanup_after": true
+        "payload_type": "bash",
+        "use_obfuscation": "true"
+      }
     },
-    
-    "T1543": {
+    "T1059.004": {
+      "cleanup_after": true,
       "parameters": {
-        "service_type": "systemd",
-        "service_name": "signalbench_service",
-        "command": "echo 'SignalBench service execution' > /tmp/signalbench_service_execution",
-        "output_dir": "/tmp/signalbench_service",
-        "install": false
-      },
-      "cleanup_after": true
+        "workspace_parent": "/tmp"
+      }
     },
-    
-    "T1548.003": {
+    "T1059.004.001": {
+      "cleanup_after": true,
       "parameters": {
-        "username": "signalbench_user",
-        "privileges": "ALL=(ALL:ALL) NOPASSWD: ALL"
-      },
-      "cleanup_after": true
+        "command_count": "5"
+      }
     },
-    
-    "T1548.001": {
+    "T1059.006": {
+      "cleanup_after": true,
       "parameters": {
-        "target_binary": "/tmp/signalbench_suid_binary"
-      },
-      "cleanup_after": true
+        "workspace_parent": "/tmp"
+      }
     },
-    
-    "T1136.001": {
-      "parameters": {
-        "username": "signalbench_test_user",
-        "groups": "sudo,adm",
-        "shell": "/bin/bash"
-      },
-      "cleanup_after": true
-    },
-    
     "T1068": {
+      "cleanup_after": true,
       "parameters": {
-        "exploit_type": "dirty_pipe",
-        "target_file": "/tmp/signalbench_privesc_target",
-        "log_file": "/tmp/signalbench_privesc.log"
-      },
-      "cleanup_after": true
+        "cron_scan": "true",
+        "docker_exploit": "true",
+        "hijack_checks": "true",
+        "kernel_check": "true",
+        "sudo_exploit": "true",
+        "suid_scan": "true",
+        "systemd_exploit": "true"
+      }
     },
-    
-    "T1548.003.001": {
+    "T1068.001": {
+      "cleanup_after": true,
       "parameters": {
-        "command": "whoami",
-        "test_both_variants": "true",
-        "log_file": "/tmp/signalbench_sudo_exploit.log"
-      },
-      "cleanup_after": true
+        "chain_name": "test_chain",
+        "namespace_attempts": "3",
+        "table_name": "signalbench_test"
+      }
     },
-    
+    "T1068.002": {
+      "cleanup_after": true,
+      "parameters": {
+        "child_processes": "4",
+        "race_attempts": "5",
+        "use_ptrace": "true"
+      }
+    },
+    "T1068.003": {
+      "cleanup_after": true,
+      "parameters": {
+        "num_files": "5",
+        "xattr_iterations": "10",
+        "xattr_size": "256"
+      }
+    },
+    "T1068.004": {
+      "cleanup_after": true,
+      "parameters": {}
+    },
+    "T1070.003": {
+      "cleanup_after": true,
+      "parameters": {
+        "clear_method": "filter"
+      }
+    },
+    "T1070.004": {
+      "cleanup_after": true,
+      "parameters": {
+        "simulate_log_tampering": "true",
+        "test_files_count": "10",
+        "use_shred": "true"
+      }
+    },
+    "T1070.004-SELF": {
+      "cleanup_after": true,
+      "parameters": {}
+    },
+    "T1071-IOC-ASYNCRAT": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071-IOC-BLACKENERGY": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071-IOC-DNS": {
+      "cleanup_after": true,
+      "parameters": {}
+    },
+    "T1071-IOC-DRAGONFLY": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071-IOC-HADES": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071-IOC-HAVEX": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071-IOC-HTTP": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071-IOC-KAPEKA": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071-IOC-STRATUM": {
+      "cleanup_after": true,
+      "parameters": {}
+    },
+    "T1071-IOC-STUXNET": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071-IOC-TELEBOTS": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071-IOC-VOLTTYPHOON": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071-IOC-VPNFILTER": {
+      "cleanup_after": true,
+      "parameters": {
+        "timeout": "3"
+      }
+    },
+    "T1071.005-IOCONTROL": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1071.005-MQTT": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1082": {
+      "cleanup_after": true,
+      "parameters": {
+        "commands": "uname -a,hostnamectl,cat /etc/os-release,lscpu,free -m,df -h"
+      }
+    },
+    "T1095": {
+      "cleanup_after": true,
+      "parameters": {
+        "port": "4444",
+        "protocol": "tcp"
+      }
+    },
+    "T1098": {
+      "cleanup_after": true,
+      "parameters": {
+        "add_ssh_key": "true",
+        "add_to_groups": "true",
+        "modify_shell": "true",
+        "test_username": "signalbench_testuser"
+      }
+    },
+    "T1105": {
+      "cleanup_after": true,
+      "parameters": {
+        "execute": "true",
+        "url": "https://wildfire.paloaltonetworks.com/publicapi/test/elf"
+      }
+    },
+    "T1105.001": {
+      "cleanup_after": true,
+      "parameters": {
+        "repo_count": "5"
+      }
+    },
+    "T1106-IOURING": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_file": "/etc/passwd"
+      }
+    },
+    "T1110.001-S7": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1110.002": {
+      "cleanup_after": true,
+      "parameters": {
+        "attempt_count": "8",
+        "target_host": "localhost",
+        "target_port": "22"
+      }
+    },
+    "T1119": {
+      "cleanup_after": true,
+      "parameters": {
+        "max_file_size": "1048576",
+        "max_files": "50"
+      }
+    },
+    "T1136.001": {
+      "cleanup_after": true,
+      "parameters": {
+        "username": "signalbench_test"
+      }
+    },
+    "T1205": {
+      "cleanup_after": true,
+      "parameters": {
+        "interface": "eth0",
+        "knock_ports": "1337,31337,8080"
+      }
+    },
+    "T1218": {
+      "cleanup_after": true,
+      "parameters": {
+        "delay_ms": "250",
+        "patterns": "all"
+      }
+    },
+    "T1486-RANSOM": {
+      "cleanup_after": true,
+      "parameters": {
+        "concurrent": "false",
+        "victim_file_count": "150",
+        "workspace_parent": "/tmp"
+      }
+    },
+    "T1490": {
+      "cleanup_after": true,
+      "parameters": {}
+    },
+    "T1496": {
+      "cleanup_after": true,
+      "parameters": {
+        "cpu_threads": "2",
+        "disk_io_files": "20",
+        "duration_seconds": "10",
+        "memory_mb": "100"
+      }
+    },
+    "T1505.003": {
+      "cleanup_after": true,
+      "parameters": {}
+    },
+    "T1543": {
+      "cleanup_after": true,
+      "parameters": {
+        "install_service": "false",
+        "technique": "systemd",
+        "workspace_parent": "/tmp"
+      }
+    },
+    "T1547.002": {
+      "cleanup_after": true,
+      "parameters": {}
+    },
     "T1548-GTFOBINS": {
+      "cleanup_after": true,
       "parameters": {
         "check_sudo": "true",
         "check_suid": "true",
-        "generate_telemetry": "true",
-        "log_file": "/tmp/signalbench_gtfobins.log"
-      },
-      "cleanup_after": true
+        "generate_telemetry": "true"
+      }
     },
-    
-    "T1611-SOCK": {
+    "T1548.001": {
+      "cleanup_after": true,
       "parameters": {
-        "socket_path": "/var/run/docker.sock",
-        "output_dir": "/tmp/signalbench_socket_escape"
-      },
-      "cleanup_after": true
+        "test_execution": "true"
+      }
     },
-    
-    "T1611-PRIV": {
+    "T1548.003": {
+      "cleanup_after": true,
       "parameters": {
-        "output_dir": "/tmp/signalbench_priv_escape",
-        "test_mount": "true"
-      },
-      "cleanup_after": true
+        "test_sudo": "true"
+      }
     },
-    
-    "T1611-MOUNT": {
+    "T1548.003.001": {
+      "cleanup_after": true,
       "parameters": {
-        "output_dir": "/tmp/signalbench_mount_escape",
-        "test_read": "true"
-      },
-      "cleanup_after": true
+        "command": "id",
+        "test_both_variants": "true"
+      }
     },
-    
-    "T1611-CGROUP": {
+    "T1552.001": {
+      "cleanup_after": true,
       "parameters": {
-        "output_dir": "/tmp/signalbench_cgroup_escape",
-        "simulate_payload": "true"
-      },
-      "cleanup_after": true
+        "workspace_parent": "/tmp"
+      }
     },
-    
-    "T1611-MODULE": {
+    "T1556.003": {
+      "cleanup_after": true,
       "parameters": {
-        "output_dir": "/tmp/signalbench_module_escape",
-        "enumerate_modules": "true"
-      },
-      "cleanup_after": true
+        "module_name": "pam_signalbench_backdoor.so",
+        "pam_file": "/etc/pam.d/sshd"
+      }
     },
-    
-    "T1611-RECON": {
+    "T1562.001": {
+      "cleanup_after": true,
+      "parameters": {}
+    },
+    "T1562.002": {
+      "cleanup_after": true,
       "parameters": {
-        "output_dir": "/tmp/signalbench_container_recon",
-        "scan_gateway": "true",
-        "credential_hunt": "true"
-      },
-      "cleanup_after": true
+        "disable_service": "true",
+        "modify_config": "false"
+      }
     },
-    
-    "T1611-PIDNS": {
+    "T1567.002-SP": {
+      "cleanup_after": true,
+      "parameters": {}
+    },
+    "T1572-SOFTETHER": {
+      "cleanup_after": true,
       "parameters": {
-        "output_dir": "/tmp/signalbench_pidns_escape",
-        "enumerate_processes": "true"
-      },
-      "cleanup_after": true
+        "timeout": "5"
+      }
     },
-    
-    "T1611-SUID": {
-      "parameters": {
-        "output_dir": "/tmp/signalbench_suid_escape",
-        "search_paths": "/usr/bin,/usr/sbin,/bin,/sbin"
-      },
-      "cleanup_after": true
+    "T1574.007": {
+      "cleanup_after": true,
+      "parameters": {}
     },
-    
     "T1611-BREAKOUT": {
+      "cleanup_after": true,
       "parameters": {
-        "output_dir": "/tmp/signalbench_breakout",
-        "try_all_vectors": "true"
-      },
-      "cleanup_after": true
+        "test_binfmt": "true",
+        "test_core_pattern": "true",
+        "test_uevent": "true"
+      }
     },
-    
+    "T1611-CGROUP": {
+      "cleanup_after": true,
+      "parameters": {
+        "attempt_cgroup_mount": "true",
+        "simulate_payload": "true"
+      }
+    },
     "T1611-CVE": {
-      "parameters": {
-        "output_dir": "/tmp/signalbench_cve_check",
-        "check_all": "true"
-      },
-      "cleanup_after": true
+      "cleanup_after": true,
+      "parameters": {}
     },
-    
+    "T1611-MODULE": {
+      "cleanup_after": true,
+      "parameters": {
+        "enumerate_modules": "true",
+        "test_insmod": "true"
+      }
+    },
+    "T1611-MOUNT": {
+      "cleanup_after": true,
+      "parameters": {
+        "test_read": "true",
+        "test_write": "true"
+      }
+    },
     "T1611-NS": {
-      "parameters": {
-        "output_dir": "/tmp/signalbench_ns_escape",
-        "enumerate_namespaces": "true"
-      },
-      "cleanup_after": true
+      "cleanup_after": true,
+      "parameters": {}
     },
-    
-    "T1068.001": {
+    "T1611-PIDNS": {
+      "cleanup_after": true,
       "parameters": {
-        "output_dir": "/tmp/signalbench_nftables_exploit",
-        "rule_iterations": "50",
-        "fork_attempts": "10"
-      },
-      "cleanup_after": true
+        "enumerate_processes": "true",
+        "test_ptrace": "true"
+      }
     },
-    
-    "T1068.002": {
+    "T1611-PRIV": {
+      "cleanup_after": true,
       "parameters": {
-        "output_dir": "/tmp/signalbench_timer_race",
-        "child_count": "5",
-        "race_iterations": "100",
-        "use_ptrace": "true"
-      },
-      "cleanup_after": true
+        "test_mount": "true",
+        "test_nsenter": "true"
+      }
     },
-    
-    "T1068.003": {
+    "T1611-RECON": {
+      "cleanup_after": true,
       "parameters": {
-        "output_dir": "/tmp/signalbench_xattr_exploit",
-        "test_file_count": "5",
-        "xattr_iterations": "50"
-      },
-      "cleanup_after": true
+        "credential_hunt": "true",
+        "dns_enum": "true",
+        "scan_gateway": "true"
+      }
     },
-    
-    "T1068.004": {
+    "T1611-SOCK": {
+      "cleanup_after": true,
       "parameters": {
-        "target_file": "/usr/bin/su"
-      },
-      "cleanup_after": true
+        "attempt_pull": "true",
+        "attempt_run": "true",
+        "socket_path": "/var/run/docker.sock"
+      }
     },
-    
-    "T1106-IOURING": {
+    "T1611-SUID": {
+      "cleanup_after": true,
       "parameters": {
-        "target_file": "/etc/passwd"
-      },
-      "cleanup_after": true
+        "test_shared_dirs": "true"
+      }
     },
-    
     "T1611.012": {
-      "parameters": {
-        "output_dir": "/tmp/signalbench_runc_masked",
-        "target_paths": "/proc/sys/kernel/core_pattern,/proc/sysrq-trigger"
-      },
-      "cleanup_after": true
+      "cleanup_after": true,
+      "parameters": {}
     },
-    
     "T1611.013": {
-      "parameters": {
-        "output_dir": "/tmp/signalbench_runc_console",
-        "console_targets": "/dev/console,/dev/tty,/dev/ptmx"
-      },
-      "cleanup_after": true
+      "cleanup_after": true,
+      "parameters": {}
     },
-    
     "T1611.014": {
-      "parameters": {
-        "output_dir": "/tmp/signalbench_runc_procfs",
-        "proc_targets": "/proc/sys/kernel/hostname,/proc/sys/kernel/core_pattern"
-      },
-      "cleanup_after": true
+      "cleanup_after": true,
+      "parameters": {}
     },
-    
-    "S1109": {
-      "parameters": {
-        "timeout": "10",
-        "memory_size": "32",
-        "scan_interval": "1",
-        "output_dir": "/tmp/signalbench_pacemaker"
-      },
-      "cleanup_after": true
+    "T1620": {
+      "cleanup_after": true,
+      "parameters": {}
     },
-
-    "S1161": {
+    "T1692.001-COSMICENERGY": {
+      "cleanup_after": true,
       "parameters": {
-        "masquerade_name": "/sbin/udevd",
-        "pid_filename": "haldrund.pid",
-        "listen_seconds": "5"
-      },
-      "cleanup_after": true
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1692.001-DNP3": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1692.001-ENIP": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1692.001-FORESCOUT": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1692.001-IEC104": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1692.001-INDUSTROYER": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1692.001-INDUSTROYER2": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1692.001-MMS": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1692.001-MODBUS": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1692.001-PCOM": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1692.001-S7": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "s7.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
+    },
+    "T1694.001-SEL": {
+      "cleanup_after": true,
+      "parameters": {
+        "target_host": "sinkhole.signalbench.sigre.xyz",
+        "timeout_ms": "3000"
+      }
     }
-  },
-  
-  "global": {
-    "dry_run": false,
-    "cleanup_after": true,
-    "force": true,
-    "debug": false,
-    "log_level": "info"
   }
 }

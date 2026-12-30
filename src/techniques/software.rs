@@ -6,14 +6,15 @@
 // designed to match YARA signatures and documented techniques for security analytics research
 
 use crate::config::TechniqueConfig;
-use crate::techniques::{AttackTechnique, SimulationResult, Technique, TechniqueParameter};
+use crate::techniques::{AttackTechnique, Matrix, SimulationResult, Technique, TechniqueParameter};
+use crate::utils::bounded::Command;
+use crate::utils::run_files::{
+    private_file, private_run_dir, remove_artifacts, undo_failed_run, write_private,
+};
 use crate::techniques::{CleanupFuture, ExecuteFuture};
 use async_trait::async_trait;
-use log::{info, warn};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use tokio::process::Command;
+use log::info;
+use std::time::Duration;
 
 // Embed the compiled pacemaker helper binary
 static PACEMAKER_BINARY: &[u8] = include_bytes!("../../embedded_binaries/pacemaker_helper");
@@ -53,13 +54,13 @@ impl AttackTechnique for S1109Pacemaker {
             platforms: vec!["Linux".to_string()],
             permissions: vec!["user".to_string()],
             voltron_only: false,
+            matrix: Matrix::Enterprise,
         }
     }
 
     fn execute<'a>(&'a self, config: &'a TechniqueConfig, dry_run: bool) -> ExecuteFuture<'a> {
         Box::pin(async move {
-            let binary_path = "/tmp/signalbench_sim-pacemaker";
-            let launcher_path = "/tmp/signalbench_sim-pacemaker-launcher.sh";
+            let work_base = "/tmp/signalbench_sim-pacemaker";
 
             let timeout = config
                 .parameters
@@ -79,13 +80,11 @@ impl AttackTechnique for S1109Pacemaker {
                 .unwrap_or(&"2".to_string())
                 .clone();
 
-            let cred_files = vec![
-                "/tmp/signalbench_sim_dsactiveuser.statementcounters",
-                "/tmp/signalbench_sim_dsstartssh.statementcounters",
-                "/tmp/signalbench_sim_dsserver-check.statementcounters",
-            ];
+            let cred_files = PACEMAKER_CRED_FILES;
 
             if dry_run {
+                let binary_path = format!("{work_base}_<random>/signalbench_sim-pacemaker");
+                let launcher_path = format!("{work_base}_<random>/signalbench_sim-pacemaker-launcher.sh");
                 let message = format!(
                     "[DRY RUN] Would perform the following actions:\n\
                     1. Extract embedded PACEMAKER binary ({} bytes) to: {}\n\
@@ -105,8 +104,8 @@ impl AttackTechnique for S1109Pacemaker {
                     success: true,
                     message,
                     artifacts: vec![
-                        binary_path.to_string(),
-                        launcher_path.to_string(),
+                        binary_path,
+                        launcher_path,
                         cred_files[0].to_string(),
                         cred_files[1].to_string(),
                         cred_files[2].to_string(),
@@ -115,102 +114,19 @@ impl AttackTechnique for S1109Pacemaker {
                 });
             }
 
-            info!(
-                "Extracting embedded PACEMAKER simulation binary ({} bytes)",
-                PACEMAKER_BINARY.len()
-            );
+            let mut artifacts = Vec::new();
+            let run = [timeout.as_str(), memory_size.as_str(), scan_interval.as_str()];
+            let (binary_path, launcher_path) = match deploy(work_base, &cred_files, run, &mut artifacts).await {
+                Ok(paths) => paths,
+                Err(e) => return Err(undo_failed_run(self, &artifacts, e).await),
+            };
 
-            // Securely create the binary file using create_new() and O_NOFOLLOW to prevent symlink attacks
-            // O_NOFOLLOW ensures that symlinks are rejected, even if they point to non-existent files
-            // This will fail if the file already exists or if the path is a symlink
-            let mut binary_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o755)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(binary_path)
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        format!("PACEMAKER binary path already exists (possible symlink attack): {binary_path}")
-                    } else if e.raw_os_error() == Some(libc::ELOOP) {
-                        format!("PACEMAKER binary path is a symlink (symlink attack prevented): {binary_path}")
-                    } else {
-                        format!("Failed to create PACEMAKER binary: {e}")
-                    }
-                })?;
-
-            binary_file
-                .write_all(PACEMAKER_BINARY)
-                .map_err(|e| format!("Failed to write PACEMAKER binary content: {e}"))?;
-
-            // Explicitly drop the file handle to close it before execution
-            drop(binary_file);
-
-            // Read the binary via cat to trigger content/bytecode scanning before execution
-            match std::process::Command::new("cat").arg(binary_path).output() {
-                Ok(out) => info!(
-                    "PACEMAKER binary cat: ok ({} bytes read)",
-                    out.stdout.len()
-                ),
-                Err(e) => info!("PACEMAKER binary cat failed: {e}"),
-            }
-
-            info!("Creating PACEMAKER launcher script");
-
-            // Securely create the launcher script using create_new() and O_NOFOLLOW to prevent symlink attacks
-            let launcher_script = format!(
-                "#!/bin/bash\n\
-                # SignalBench simulation of PACEMAKER launcher\n\
-                # Based on Mandiant report: SHA256 4c5555955b2e6dc55f52b0c1a3326f3d07b325b112060329c503b294208960ec\n\
-                {binary_path} -t $1 -m 16 -s 2 &\n"
-            );
-
-            let mut launcher_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o755)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(launcher_path)
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        format!("Launcher script path already exists (possible symlink attack): {launcher_path}")
-                    } else if e.raw_os_error() == Some(libc::ELOOP) {
-                        format!("Launcher script path is a symlink (symlink attack prevented): {launcher_path}")
-                    } else {
-                        format!("Failed to create launcher script: {e}")
-                    }
-                })?;
-
-            launcher_file
-                .write_all(launcher_script.as_bytes())
-                .map_err(|e| format!("Failed to write launcher script content: {e}"))?;
-
-            // Explicitly drop the file handle to close it before execution
-            drop(launcher_file);
-
-            info!("Executing PACEMAKER simulation (timeout: {timeout}s, memory: {memory_size}MB, interval: {scan_interval}s)");
-
-            // Execute the binary with parameters matching Mandiant report
-            let output = Command::new(binary_path)
-                .args(["-t", &timeout, "-m", &memory_size, "-s", &scan_interval])
-                .output()
-                .await
-                .map_err(|e| format!("Failed to execute PACEMAKER binary: {e}"))?;
-
-            if !output.status.success() {
-                return Err(format!(
-                    "PACEMAKER execution failed with exit code: {}",
-                    output.status.code().unwrap_or(-1)
-                ));
-            }
-
-            // Verify credential files were created
-            let mut created_files = Vec::new();
-            for file in &cred_files {
-                if std::path::Path::new(file).exists() {
-                    created_files.push(file.to_string());
-                }
-            }
+            // Verify credential files were created (the helper filled the
+            // empty ones deploy made)
+            let created_files: Vec<&str> = cred_files
+                .into_iter()
+                .filter(|f| std::fs::metadata(f).is_ok_and(|m| m.len() > 0))
+                .collect();
 
             info!("PACEMAKER simulation completed successfully");
 
@@ -227,13 +143,7 @@ impl AttackTechnique for S1109Pacemaker {
                 technique_id: self.info().id,
                 success: true,
                 message,
-                artifacts: vec![
-                    binary_path.to_string(),
-                    launcher_path.to_string(),
-                    cred_files[0].to_string(),
-                    cred_files[1].to_string(),
-                    cred_files[2].to_string(),
-                ],
+                artifacts,
                 cleanup_required: true,
             })
         })
@@ -243,34 +153,123 @@ impl AttackTechnique for S1109Pacemaker {
         Box::pin(async move {
             info!("Cleaning up PACEMAKER simulation artifacts");
 
-            for artifact in artifacts {
-                if std::path::Path::new(artifact).exists() {
-                    if let Err(e) = fs::remove_file(artifact) {
-                        warn!("Failed to remove {artifact}: {e}");
-                    } else {
-                        info!("Removed: {artifact}");
-                    }
-                }
-            }
-
-            // Also clean up any leftover credential files from previous runs
-            let additional_files = vec![
-                "/tmp/signalbench_sim_dsactiveuser.statementcounters",
-                "/tmp/signalbench_sim_dsstartssh.statementcounters",
-                "/tmp/signalbench_sim_dsserver-check.statementcounters",
-            ];
-
-            for file in &additional_files {
-                if std::path::Path::new(file).exists() {
-                    if let Err(e) = fs::remove_file(file) {
-                        warn!("Failed to remove credential file {file}: {e}");
-                    } else {
-                        info!("Removed credential file: {file}");
-                    }
-                }
-            }
-
-            Ok(())
+            remove_artifacts(artifacts)
         })
+    }
+}
+
+/// Where the helper writes its simulated credential files: paths compiled
+/// into it (helpers/pacemaker), opened with a plain create.
+const PACEMAKER_CRED_FILES: [&str; 3] = [
+    "/tmp/signalbench_sim_dsactiveuser.statementcounters",
+    "/tmp/signalbench_sim_dsstartssh.statementcounters",
+    "/tmp/signalbench_sim_dsserver-check.statementcounters",
+];
+
+/// Make the credential files the helper will open, empty and 0600: a link
+/// or file someone else left at one of those fixed paths would have the
+/// helper, run as root, write over whatever it names.  When one is there the
+/// helper is not run.  Once made they are ours: /tmp is sticky.
+fn claim_cred_files(files: &[&str], artifacts: &mut Vec<String>) -> Result<(), String> {
+    for file in files {
+        private_file(file).map_err(|e| {
+            format!("PACEMAKER not run: its credential file path is taken: {e}")
+        })?;
+        artifacts.push(file.to_string());
+    }
+    Ok(())
+}
+
+/// Unpack the helper and its launcher into a private directory and run it
+/// with `[timeout, memory, interval]`.  Returns the two paths.
+async fn deploy(
+    work_base: &str,
+    cred_files: &[&str],
+    [timeout, memory_size, scan_interval]: [&str; 3],
+    artifacts: &mut Vec<String>,
+) -> Result<(String, String), String> {
+    use std::os::unix::fs::PermissionsExt;
+    // The helper sleeps for `timeout` seconds; not longer than this.
+    let seconds: u64 = timeout
+        .parse()
+        .ok()
+        .filter(|s| *s <= 300)
+        .ok_or("timeout must be a whole number of seconds, at most 300")?;
+    claim_cred_files(cred_files, artifacts)?;
+
+    info!("Extracting embedded PACEMAKER simulation binary ({} bytes)", PACEMAKER_BINARY.len());
+    let dir = private_run_dir(work_base)?;
+    artifacts.push(dir.clone());
+    let binary_path = format!("{dir}/signalbench_sim-pacemaker");
+    let launcher_path = format!("{dir}/signalbench_sim-pacemaker-launcher.sh");
+    let executable = |path: &str, bytes: &[u8]| {
+        write_private(path, bytes)
+            .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)))
+            .map_err(|e| format!("Failed to create {path}: {e}"))
+    };
+    executable(&binary_path, PACEMAKER_BINARY)?;
+
+    // Read the binary via cat to trigger content/bytecode scanning before execution
+    match Command::new("cat").arg(&binary_path).output().await {
+        Ok(out) => info!("PACEMAKER binary cat: ok ({} bytes read)", out.stdout.len()),
+        Err(e) => info!("PACEMAKER binary cat failed: {e}"),
+    }
+
+    info!("Creating PACEMAKER launcher script");
+    let launcher_script = format!(
+        "#!/bin/bash\n\
+        # SignalBench simulation of PACEMAKER launcher\n\
+        # Based on Mandiant report: SHA256 4c5555955b2e6dc55f52b0c1a3326f3d07b325b112060329c503b294208960ec\n\
+        {binary_path} -t $1 -m 16 -s 2 &\n"
+    );
+    executable(&launcher_path, launcher_script.as_bytes())?;
+
+    info!("Executing PACEMAKER simulation (timeout: {timeout}s, memory: {memory_size}MB, interval: {scan_interval}s)");
+    // Execute the binary with parameters matching Mandiant report
+    let output = Command::new(&binary_path)
+        .args(["-t", timeout, "-m", memory_size, "-s", scan_interval])
+        .limit(Duration::from_secs(seconds + 30))
+        .output()
+        .await
+        .map_err(|e| format!("Failed to execute PACEMAKER binary: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "PACEMAKER execution failed with exit code: {}",
+            output.status.code().unwrap_or(-1)
+        ));
+    }
+    Ok((binary_path, launcher_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    /// The helper opens its three fixed /tmp paths with a plain create: a
+    /// link planted at one had root write over its target.
+    #[test]
+    fn the_credential_files_are_ours_before_the_helper_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
+        let (a, b) = (p("a.statementcounters"), p("b.statementcounters"));
+        let mut artifacts = vec![];
+        claim_cred_files(&[&a, &b], &mut artifacts).unwrap();
+        assert_eq!(artifacts, [a.clone(), b.clone()]);
+        assert_eq!(std::fs::metadata(&a).unwrap().mode() & 0o777, 0o600);
+        // a planted link: refused, its target untouched, and what was
+        // claimed before it is in the artifacts for the undo
+        std::fs::write(p("target"), b"keep").unwrap();
+        std::fs::remove_file(&b).unwrap();
+        symlink(p("target"), &b).unwrap();
+        let mut artifacts = vec![];
+        let e = claim_cred_files(&[&a, &b], &mut artifacts).unwrap_err();
+        assert!(e.contains("not run") && artifacts == [a], "{e}");
+        assert_eq!(std::fs::read(p("target")).unwrap(), b"keep");
+        assert_eq!(PACEMAKER_CRED_FILES.len(), 3);
+        let helper = include_str!("../../helpers/pacemaker/src/main.rs");
+        for f in PACEMAKER_CRED_FILES {
+            assert!(helper.contains(f), "{f} is not the helper's path");
+        }
     }
 }

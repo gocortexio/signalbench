@@ -15,6 +15,11 @@
 #![allow(clippy::only_used_in_recursion)]
 #![allow(clippy::collapsible_if)]
 
+// First: its println!, print! and eprintln! replace the standard ones in
+// every module below.
+#[macro_use]
+pub mod output;
+
 pub mod chain;
 pub mod cli;
 pub mod config;
