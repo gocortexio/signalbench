@@ -393,5 +393,3 @@ jobs:
           - **MITRE ATT&CK Integration:** Real technique implementations
           - **Cross-platform:** Multiple Linux distributions supported
           - **Safe Testing:** Built-in cleanup and safety mechanisms
-
-
